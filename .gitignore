@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.tools/
+android/
+.env
+.env.local
+*.log
+*.deb
+*.apk
+.DS_Store

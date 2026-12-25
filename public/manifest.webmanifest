@@ -1,0 +1,10 @@
+{
+  "name": "ZotInk 文献阅读",
+  "short_name": "ZotInk",
+  "description": "支持 Zotero 同步、自定义 WebDAV、手写批注回传与 AI 伴读的安卓平板文献阅读器",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#1e293b",
+  "orientation": "any"
+}

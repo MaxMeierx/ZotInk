@@ -1,0 +1,908 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
+import {
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type JournalRankInfo,
+  type PaperNote,
+  type PdfFigureItem,
+  type ReadingProgress,
+  type UiThemeMode,
+  type ZoteroCollection,
+  type ZoteroItem,
+} from './types';
+import {
+  deleteCachedPdf,
+  deleteNoteLocal,
+  getAllCollections,
+  getAllItems,
+  getAllJournalRanks,
+  getAllReadingProgress,
+  getCachedPdf,
+  getCachedTextAttachment,
+  getNotesByParent,
+  listCachedPdfKeys,
+  loadSettings,
+  putItems,
+  putNote,
+  saveCachedPdf,
+  saveCachedTextAttachment,
+  saveReadingProgress,
+  saveSettings,
+} from './services/db';
+import {
+  downloadPdfFromZoteroStorage,
+  downloadTextAttachmentFromZoteroStorage,
+  enrichItemFromRawData,
+  syncReadingProgressToZoteroExtra,
+  syncZoteroLibrary,
+  updateItemTitleTranslationInZotero,
+} from './services/zotero';
+import {
+  downloadPdfFromWebDav,
+  downloadTextAttachmentFromWebDav,
+} from './services/webdav';
+import { fetchEasyScholarRank, normalizePublicationName } from './services/easyscholar';
+import { LibraryView } from './components/LibraryView';
+import { PdfReaderView } from './components/PdfReaderView';
+import {
+  RightAssistantDrawer,
+  type DockedScreenshotRequest,
+  type DockedSelectionRequest,
+  type DrawerTab,
+} from './components/RightAssistantDrawer';
+import { SecondaryPdfPane } from './components/SecondaryPdfPane';
+import { DualPdfPickerModal } from './components/DualPdfPickerModal';
+import { MarkdownViewerModal } from './components/MarkdownViewerModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+
+interface ActiveReadingSession {
+  paperKey: string;
+  attachmentKey: string;
+  pdfData: ArrayBuffer;
+  initialPage?: number;
+}
+
+interface SecondaryPdfSession {
+  title: string;
+  attachmentKey: string;
+  pdfData: ArrayBuffer;
+}
+
+export function App() {
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [collections, setCollections] = useState<ZoteroCollection[]>([]);
+  const [items, setItems] = useState<ZoteroItem[]>([]);
+  const [cachedPdfKeys, setCachedPdfKeys] = useState<Set<string>>(new Set());
+  const [progressMap, setProgressMap] = useState<Map<string, ReadingProgress>>(new Map());
+  const [journalRankMap, setJournalRankMap] = useState<Map<string, JournalRankInfo>>(new Map());
+  const [queryingRanks, setQueryingRanks] = useState(false);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('zotero');
+  const [syncing, setSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState('');
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [openingAttachmentKey, setOpeningAttachmentKey] = useState<string | null>(null);
+
+  const openSettingsModal = useCallback((tab: SettingsTab = 'zotero') => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  // Active Primary Reader Session
+  const [session, setSession] = useState<ActiveReadingSession | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('zotink_right_panel_width') || 380);
+    return Number.isFinite(saved) && saved >= 260 && saved <= 760 ? saved : 380;
+  });
+  const [resizingRightPanel, setResizingRightPanel] = useState(false);
+  const rightResizeRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('ai');
+  const [jumpToPageRequest, setJumpToPageRequest] = useState<{
+    pageNumber: number;
+    snippet?: string;
+    nonce: number;
+  } | null>(null);
+  const [captureFigureNonce, setCaptureFigureNonce] = useState(0);
+  const [captureNoteScreenshotNonce, setCaptureNoteScreenshotNonce] = useState(0);
+  const [captureScreenshotTranslateNonce, setCaptureScreenshotTranslateNonce] = useState(0);
+  const [dockedSelection, setDockedSelection] = useState<DockedSelectionRequest | null>(null);
+  const [dockedScreenshot, setDockedScreenshot] = useState<DockedScreenshotRequest | null>(null);
+  const [createTextMarkRequest, setCreateTextMarkRequest] = useState<{
+    type: 'highlight' | 'underline';
+    pageIndex: number;
+    text: string;
+    rects: number[][];
+    color: string;
+    nonce: number;
+  } | null>(null);
+  const [latestCustomFigure, setLatestCustomFigure] = useState<PdfFigureItem | null>(null);
+
+  // Shared Notes & Active Target Note state for current reading paper
+  const [paperNotes, setPaperNotes] = useState<PaperNote[]>([]);
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+
+  // Secondary Dual-PDF Split-Screen Session
+  const [secondaryPdf, setSecondaryPdf] = useState<SecondaryPdfSession | null>(null);
+  const [splitPickerOpen, setSplitPickerOpen] = useState(false);
+  const [loadingSplitKey, setLoadingSplitKey] = useState<string | null>(null);
+
+  // Markdown Attachment Viewer Modal
+  const [mdViewer, setMdViewer] = useState<{ title: string; content: string } | null>(null);
+
+  const [pendingQuote, setPendingQuote] = useState<{
+    text: string;
+    pageIndex: number;
+    promptPrefix?: string;
+    nonce: number;
+  } | null>(null);
+  const [latestSelectionQuote, setLatestSelectionQuote] = useState<{
+    text: string;
+    pageIndex: number;
+  } | null>(null);
+
+  const progressSyncTimerRef = useRef<number | null>(null);
+  const autoSyncInitRef = useRef(false);
+
+  // Apply global UI surface theme & accent palette onto <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-ui-theme', settings.reader.uiTheme || 'light');
+    root.setAttribute('data-ui-accent', settings.reader.uiAccent || 'blue');
+  }, [settings.reader.uiTheme, settings.reader.uiAccent]);
+
+  const reloadLocalLibrary = useCallback(async () => {
+    const [s, cols, its, cached, progs, ranks] = await Promise.all([
+      loadSettings(),
+      getAllCollections(),
+      getAllItems(),
+      listCachedPdfKeys(),
+      getAllReadingProgress(),
+      getAllJournalRanks(),
+    ]);
+    setSettings(s);
+    setSettingsLoaded(true);
+    setCollections(cols);
+    setItems(its.map(enrichItemFromRawData));
+    setCachedPdfKeys(cached);
+
+    const pMap = new Map<string, ReadingProgress>();
+    for (const p of progs) pMap.set(p.attachmentKey, p);
+    setProgressMap(pMap);
+
+    const rMap = new Map<string, JournalRankInfo>();
+    for (const r of ranks) rMap.set(r.publicationName, r);
+    setJournalRankMap(rMap);
+  }, []);
+
+  useEffect(() => {
+    void reloadLocalLibrary();
+  }, [reloadLocalLibrary]);
+
+  const handleUpdateSettings = useCallback(async (next: AppSettings) => {
+    setSettings(next);
+    await saveSettings(next);
+  }, []);
+
+  const handleCycleUiTheme = useCallback(() => {
+    const order: UiThemeMode[] = ['light', 'warm', 'dark'];
+    const cur = settings.reader.uiTheme || 'light';
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    void handleUpdateSettings({
+      ...settings,
+      reader: { ...settings.reader, uiTheme: next },
+    });
+  }, [settings, handleUpdateSettings]);
+
+  const handleQueryJournalRanks = useCallback(
+    async (singlePublication?: string) => {
+      const secretKey = settings.easyscholar.secretKey?.trim();
+      if (!secretKey) {
+        setSettingsOpen(true);
+        return;
+      }
+
+      setQueryingRanks(true);
+      setErrorBanner(null);
+
+      try {
+        const targets: string[] = [];
+        if (singlePublication) {
+          targets.push(singlePublication);
+        } else {
+          const seen = new Set<string>();
+          for (const it of items) {
+            if (!it.publicationTitle) continue;
+            const norm = normalizePublicationName(it.publicationTitle);
+            if (!norm || seen.has(norm) || journalRankMap.has(norm)) continue;
+            seen.add(norm);
+            targets.push(it.publicationTitle);
+          }
+        }
+
+        // Batch query up to 25 uncached unique journals per click with gentle spacing
+        const batch = targets.slice(0, 25);
+        for (let i = 0; i < batch.length; i++) {
+          const pub = batch[i];
+          try {
+            const rank = await fetchEasyScholarRank(secretKey, pub);
+            if (rank) {
+              setJournalRankMap((prev) => {
+                const next = new Map(prev);
+                next.set(rank.publicationName, rank);
+                return next;
+              });
+            }
+          } catch (err) {
+            if (singlePublication) {
+              setErrorBanner(err instanceof Error ? err.message : '期刊查询失败');
+            }
+          }
+          if (i < batch.length - 1) {
+            await new Promise((r) => window.setTimeout(r, 380));
+          }
+        }
+      } finally {
+        setQueryingRanks(false);
+      }
+    },
+    [settings.easyscholar.secretKey, items, journalRankMap],
+  );
+
+  const handleSyncZotero = useCallback(
+    async (forceFull = false, silent = false) => {
+      if (!settings.zotero.apiKey) {
+        if (!silent) setSettingsOpen(true);
+        return;
+      }
+      setSyncing(true);
+      if (!silent) setErrorBanner(null);
+      setSyncProgress(forceFull ? '正在全量刷新 Zotero 文库...' : '正在同步 Zotero...');
+      try {
+        const draftSettings = structuredClone(settings);
+        await syncZoteroLibrary(draftSettings, setSyncProgress, forceFull);
+        await reloadLocalLibrary();
+      } catch (err) {
+        if (!silent) {
+          setErrorBanner(err instanceof Error ? err.message : 'Zotero 同步失败');
+        }
+      } finally {
+        setSyncing(false);
+        setSyncProgress('');
+      }
+    },
+    [settings, reloadLocalLibrary],
+  );
+
+  // Auto-sync lifecycle when syncMode === 'auto'
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    if (settings.zotero.syncMode !== 'auto' || !settings.zotero.apiKey) return;
+
+    if (!autoSyncInitRef.current) {
+      autoSyncInitRef.current = true;
+      void handleSyncZotero(false, true);
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void handleSyncZotero(false, true);
+      }
+    }, 5 * 60 * 1000);
+
+    return () => window.clearInterval(timer);
+  }, [settingsLoaded, settings.zotero.syncMode, settings.zotero.apiKey, handleSyncZotero]);
+
+  const handleToggleSyncMode = useCallback(() => {
+    const nextMode = settings.zotero.syncMode === 'auto' ? 'manual' : 'auto';
+    void handleUpdateSettings({
+      ...settings,
+      zotero: { ...settings.zotero, syncMode: nextMode },
+      reader: { ...settings.reader, autoSyncAnnotations: nextMode === 'auto' },
+    });
+  }, [settings, handleUpdateSettings]);
+
+  const handleDeleteCachedPdf = useCallback(async (attachmentKey: string) => {
+    await deleteCachedPdf(attachmentKey);
+    setCachedPdfKeys((prev) => {
+      const next = new Set(prev);
+      next.delete(attachmentKey);
+      return next;
+    });
+  }, []);
+
+  const fetchPdfBuffer = useCallback(
+    async (attachment: ZoteroItem): Promise<ArrayBuffer> => {
+      const attKey = attachment.key;
+      const cached = await getCachedPdf(attKey);
+      if (cached) return cached.data;
+
+      let pdfBuffer: ArrayBuffer;
+      let filename = attachment.filename || `${attKey}.pdf`;
+
+      if (settings.webdav.enabled && settings.webdav.url) {
+        const res = await downloadPdfFromWebDav(settings.webdav, attKey);
+        pdfBuffer = res.data;
+        filename = res.filename;
+      } else {
+        pdfBuffer = await downloadPdfFromZoteroStorage(settings, attKey);
+      }
+
+      await saveCachedPdf(attKey, filename, pdfBuffer);
+      setCachedPdfKeys((prev) => new Set(prev).add(attKey));
+      return pdfBuffer;
+    },
+    [settings],
+  );
+
+  const handleImportLocalPdf = useCallback(async (file: File) => {
+    setErrorBanner(null);
+    const buffer = await file.arrayBuffer();
+    const localKey = `local_${Date.now()}`;
+    const cleanTitle = file.name.replace(/\.pdf$/i, '');
+
+    const localItem: ZoteroItem = {
+      key: localKey,
+      version: 0,
+      itemType: 'document',
+      title: cleanTitle,
+      creators: [{ name: '本机导入' }],
+      date: new Date().toISOString().slice(0, 10),
+      publicationTitle: file.name,
+      abstractNote: '',
+      tags: ['本地'],
+      collections: [],
+      filename: file.name,
+      contentType: 'application/pdf',
+      pdfAttachmentKey: localKey,
+      isLocalOnly: true,
+      dateModified: new Date().toISOString(),
+    };
+
+    await putItems([localItem]);
+    await saveCachedPdf(localKey, file.name, buffer);
+
+    setItems((prev) => [localItem, ...prev]);
+    setCachedPdfKeys((prev) => new Set(prev).add(localKey));
+    setPdfDoc(null);
+    window.history.pushState({ zotinkReader: true }, '');
+    setSession({
+      paperKey: localKey,
+      attachmentKey: localKey,
+      pdfData: buffer,
+      initialPage: 1,
+    });
+  }, []);
+
+  const handleOpenAttachment = useCallback(
+    async (paper: ZoteroItem, attachment: ZoteroItem) => {
+      setErrorBanner(null);
+      setOpeningAttachmentKey(attachment.key);
+
+      try {
+        const pdfBuffer = await fetchPdfBuffer(attachment);
+        const savedProg = progressMap.get(attachment.key);
+        setPdfDoc(null);
+        window.history.pushState({ zotinkReader: true }, '');
+        setSession({
+          paperKey: paper.key,
+          attachmentKey: attachment.key,
+          pdfData: pdfBuffer,
+          initialPage: savedProg?.currentPage || 1,
+        });
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '打开 PDF 失败');
+      } finally {
+        setOpeningAttachmentKey(null);
+      }
+    },
+    [fetchPdfBuffer, progressMap],
+  );
+
+  // Android hardware back gesture / browser back button graceful navigation
+  useEffect(() => {
+    const onPopState = () => {
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return;
+      }
+      if (splitPickerOpen) {
+        setSplitPickerOpen(false);
+        return;
+      }
+      if (mdViewer) {
+        setMdViewer(null);
+        return;
+      }
+      if (secondaryPdf) {
+        setSecondaryPdf(null);
+        return;
+      }
+      if (session) {
+        setSession(null);
+        setPdfDoc(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [settingsOpen, splitPickerOpen, mdViewer, secondaryPdf, session]);
+
+  const handleOpenMarkdownAttachment = useCallback(
+    async (_paper: ZoteroItem, attachment: ZoteroItem) => {
+      setErrorBanner(null);
+      setOpeningAttachmentKey(attachment.key);
+      try {
+        const cached = await getCachedTextAttachment(attachment.key);
+        if (cached) {
+          setMdViewer({ title: cached.filename, content: cached.content });
+          return;
+        }
+
+        let content = '';
+        let filename = attachment.filename || attachment.title || 'note.md';
+        if (settings.webdav.enabled && settings.webdav.url) {
+          const res = await downloadTextAttachmentFromWebDav(settings.webdav, attachment.key);
+          content = res.content;
+          filename = res.filename;
+        } else {
+          content = await downloadTextAttachmentFromZoteroStorage(settings, attachment.key);
+        }
+
+        await saveCachedTextAttachment(attachment.key, filename, content);
+        setMdViewer({ title: filename, content });
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '打开 Markdown 附件失败');
+      } finally {
+        setOpeningAttachmentKey(null);
+      }
+    },
+    [settings],
+  );
+
+  const handleOpenSecondaryAttachment = useCallback(
+    async (title: string, attachment: ZoteroItem) => {
+      setLoadingSplitKey(attachment.key);
+      try {
+        const buf = await fetchPdfBuffer(attachment);
+        setSecondaryPdf({ title, attachmentKey: attachment.key, pdfData: buf });
+        setSplitPickerOpen(false);
+        if (window.innerWidth < 1360) {
+          setRightPanelOpen(false);
+        }
+      } catch (err) {
+        alert(err instanceof Error ? err.message : '加载同屏 PDF 失败');
+      } finally {
+        setLoadingSplitKey(null);
+      }
+    },
+    [fetchPdfBuffer],
+  );
+
+  const handleUpdateTitleTranslation = useCallback(
+    async (paper: ZoteroItem, translatedTitle: string) => {
+      try {
+        const updated = await updateItemTitleTranslationInZotero(settings, paper, translatedTitle);
+        setItems((prev) => prev.map((it) => (it.key === updated.key ? updated : it)));
+      } catch (err) {
+        await reloadLocalLibrary();
+        setErrorBanner(err instanceof Error ? err.message : '标题翻译回传 Zotero 失败');
+      }
+    },
+    [settings, reloadLocalLibrary],
+  );
+
+  const activePaper = useMemo(
+    () => (session ? items.find((it) => it.key === session.paperKey) || null : null),
+    [session, items],
+  );
+
+  // Load notes for active paper whenever active paper changes
+  useEffect(() => {
+    if (!activePaper) {
+      setPaperNotes([]);
+      setActiveNoteId(null);
+      return;
+    }
+    getNotesByParent(activePaper.key).then((list) => {
+      const sorted = list.sort((a, b) => b.updatedAt - a.updatedAt);
+      setPaperNotes(sorted);
+      setActiveNoteId((prev) =>
+        prev && sorted.some((n) => n.id === prev) ? prev : sorted[0]?.id || null,
+      );
+    });
+  }, [activePaper?.key]);
+
+  // Append text/screenshot/AI Q&A directly into the selected active note (auto-creates user note if none)
+  const handleAppendToActiveNote = useCallback(
+    async (snippet: string): Promise<string> => {
+      if (!activePaper) return '';
+      let target = paperNotes.find((n) => n.id === activeNoteId) || paperNotes[0];
+      if (!target) {
+        target = {
+          id: `note_${Date.now()}`,
+          parentItemKey: activePaper.key,
+          title: `${activePaper.title.slice(0, 28)} · 我的笔记`,
+          markdown: `# ${activePaper.title}\n`,
+          html: '',
+          authorType: 'user',
+          syncStatus: 'pending_create',
+          updatedAt: Date.now(),
+        };
+      }
+      const updated: PaperNote = {
+        ...target,
+        markdown: `${target.markdown.trimEnd()}\n\n${snippet.trim()}`.trimStart(),
+        syncStatus: target.zoteroKey ? 'pending_update' : 'pending_create',
+        updatedAt: Date.now(),
+      };
+      await putNote(updated);
+      setPaperNotes((prev) => {
+        const exists = prev.some((x) => x.id === updated.id);
+        return exists ? prev.map((x) => (x.id === updated.id ? updated : x)) : [updated, ...prev];
+      });
+      setActiveNoteId(updated.id);
+      return updated.title;
+    },
+    [activePaper, paperNotes, activeNoteId],
+  );
+
+  const handleDeleteNote = useCallback(
+    async (note: PaperNote) => {
+      await deleteNoteLocal(note.id);
+      setPaperNotes((prev) => {
+        const next = prev.filter((x) => x.id !== note.id);
+        setActiveNoteId((cur) => (cur === note.id ? next[0]?.id || null : cur));
+        return next;
+      });
+    },
+    [],
+  );
+
+  const activePaperAttachments = useMemo(() => {
+    if (!activePaper) return [];
+    if (activePaper.isLocalOnly || activePaper.itemType === 'attachment') {
+      return [activePaper];
+    }
+    return items.filter((it) => it.itemType === 'attachment' && it.parentItem === activePaper.key);
+  }, [activePaper, items]);
+
+  const activePaperPdfs = useMemo(
+    () =>
+      activePaperAttachments.filter(
+        (att) =>
+          att.contentType === 'application/pdf' ||
+          Boolean(att.filename?.toLowerCase().endsWith('.pdf')) ||
+          Boolean(att.isLocalOnly),
+      ),
+    [activePaperAttachments],
+  );
+
+  // Record reading progress locally + optionally sync to Zotero Extra
+  const handleProgressChange = useCallback(
+    (currentPage: number, totalPages: number) => {
+      if (!session || !activePaper || totalPages <= 0) return;
+      const percent = Math.min(100, Math.max(1, Math.round((currentPage / totalPages) * 100)));
+      const record: ReadingProgress = {
+        attachmentKey: session.attachmentKey,
+        paperKey: activePaper.key,
+        currentPage,
+        totalPages,
+        percent,
+        updatedAt: Date.now(),
+      };
+
+      setProgressMap((prev) => {
+        const next = new Map(prev);
+        next.set(record.attachmentKey, record);
+        return next;
+      });
+      void saveReadingProgress(record);
+
+      if (settings.zotero.syncReadingProgressToExtra && !activePaper.isLocalOnly) {
+        if (progressSyncTimerRef.current) {
+          window.clearTimeout(progressSyncTimerRef.current);
+        }
+        progressSyncTimerRef.current = window.setTimeout(() => {
+          void syncReadingProgressToZoteroExtra(settings, activePaper, record).then((updated) => {
+            if (updated) {
+              setItems((prev) => prev.map((it) => (it.key === updated.key ? updated : it)));
+            }
+          });
+        }, 4000);
+      }
+    },
+    [session, activePaper, settings],
+  );
+
+  const activeJournalRank = useMemo(() => {
+    if (!activePaper?.publicationTitle) return undefined;
+    return journalRankMap.get(normalizePublicationName(activePaper.publicationTitle));
+  }, [activePaper, journalRankMap]);
+
+  return (
+    <div className="h-[100dvh] w-screen overflow-hidden bg-slate-50">
+      {!session || !activePaper ? (
+        <LibraryView
+          settings={settings}
+          collections={collections}
+          items={items}
+          cachedPdfKeys={cachedPdfKeys}
+          progressMap={progressMap}
+          journalRankMap={journalRankMap}
+          queryingRanks={queryingRanks}
+          syncing={syncing}
+          syncProgress={syncProgress}
+          openingAttachmentKey={openingAttachmentKey}
+          errorBanner={errorBanner}
+          onSync={(force) => void handleSyncZotero(force, false)}
+          onToggleSyncMode={handleToggleSyncMode}
+          onCycleUiTheme={handleCycleUiTheme}
+          onQueryJournalRanks={(pub) => void handleQueryJournalRanks(pub)}
+          onOpenAttachment={(p, att) => void handleOpenAttachment(p, att)}
+          onOpenMarkdownAttachment={(p, att) => void handleOpenMarkdownAttachment(p, att)}
+          onDeleteCachedPdf={(k) => void handleDeleteCachedPdf(k)}
+          onImportLocalPdf={(f) => void handleImportLocalPdf(f)}
+          onUpdateTitleTranslation={handleUpdateTitleTranslation}
+          onOpenSettings={(tab) => openSettingsModal(tab || 'zotero')}
+        />
+      ) : (
+        <div className="flex h-full w-full overflow-hidden relative">
+          {/* Primary PDF Reader */}
+          <div className="flex-1 min-w-0 h-full">
+            <PdfReaderView
+              paper={activePaper}
+              attachmentKey={session.attachmentKey}
+              pdfAttachments={activePaperPdfs}
+              pdfData={session.pdfData}
+              initialPage={session.initialPage}
+              jumpToPageRequest={jumpToPageRequest}
+              captureFigureRequestNonce={captureFigureNonce}
+              captureNoteScreenshotNonce={captureNoteScreenshotNonce}
+              captureScreenshotTranslateNonce={captureScreenshotTranslateNonce}
+              createTextMarkRequest={createTextMarkRequest}
+              translateTabDocked={rightPanelOpen && drawerTab === 'translate'}
+              onDockedSelection={(req) =>
+                setDockedSelection({ ...req, nonce: Date.now() })
+              }
+              onDockedScreenshot={(req) =>
+                setDockedScreenshot({ ...req, nonce: Date.now() })
+              }
+              onDockTranslateTab={() => {
+                setRightPanelOpen(true);
+                setDrawerTab('translate');
+              }}
+              onOpenSettings={(tab) => openSettingsModal(tab || 'zotero')}
+              paperNotes={paperNotes}
+              activeNoteId={activeNoteId}
+              onSelectActiveNote={(id) => setActiveNoteId(id)}
+              onOpenNotesTab={() => {
+                setRightPanelOpen(true);
+                setDrawerTab('notes');
+              }}
+              settings={settings}
+              onUpdateSettings={(next) => void handleUpdateSettings(next)}
+              onSwitchAttachment={(att) => void handleOpenAttachment(activePaper, att)}
+              onOpenSplitPicker={() => setSplitPickerOpen(true)}
+              splitActive={Boolean(secondaryPdf)}
+              onBack={() => {
+                setSession(null);
+                setSecondaryPdf(null);
+                setPdfDoc(null);
+                setLatestSelectionQuote(null);
+                setDockedSelection(null);
+                setDockedScreenshot(null);
+              }}
+              rightPanelOpen={rightPanelOpen}
+              onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+              onAskAiWithQuote={(quote, pageIndex, promptPrefix) => {
+                setRightPanelOpen(true);
+                setDrawerTab('ai');
+                setLatestSelectionQuote({ text: quote, pageIndex });
+                setPendingQuote({ text: quote, pageIndex, promptPrefix, nonce: Date.now() });
+              }}
+              onSelectionContextChange={(ctx) => {
+                if (ctx && ctx.text.trim()) {
+                  setLatestSelectionQuote(ctx);
+                }
+              }}
+              onAppendToNote={(snippet) => {
+                void handleAppendToActiveNote(snippet);
+              }}
+              onCustomFigureAdded={(fig) => {
+                setLatestCustomFigure(fig);
+                setRightPanelOpen(true);
+                setDrawerTab('figures');
+              }}
+              onPdfDocReady={setPdfDoc}
+              onCurrentPageChange={() => {}}
+              onProgressChange={handleProgressChange}
+            />
+          </div>
+
+          {/* Optional Dual-PDF Split-Screen Secondary Pane */}
+          {secondaryPdf && (
+            <div className="w-[45%] min-w-[280px] max-w-[52%] h-full shrink-0">
+              <SecondaryPdfPane
+                title={secondaryPdf.title}
+                pdfData={secondaryPdf.pdfData}
+                theme={settings.reader.theme || 'light'}
+                onClose={() => setSecondaryPdf(null)}
+              />
+            </div>
+          )}
+
+          {/* Resizable Right Assistant Drawer (AI / 翻译 / 图表 / 笔记 / 条目) */}
+          {rightPanelOpen && (
+            <div
+              className="fixed inset-y-0 right-0 z-30 shadow-2xl md:relative md:inset-auto md:z-auto md:shadow-none shrink-0 h-full"
+              style={{
+                width: `${Math.max(
+                  260,
+                  Math.min(
+                    rightPanelWidth,
+                    typeof window !== 'undefined' ? window.innerWidth - 28 : rightPanelWidth,
+                  ),
+                )}px`,
+              }}
+            >
+              {/* Draggable Left-Edge Resize Handle (Supports Touch, Stylus & Mouse) */}
+              <div
+                title="左右拖动调整右侧边栏宽度"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  rightResizeRef.current = { startX: e.clientX, startW: rightPanelWidth };
+                  setResizingRightPanel(true);
+                }}
+                onPointerMove={(e) => {
+                  const drag = rightResizeRef.current;
+                  if (!drag) return;
+                  const deltaX = drag.startX - e.clientX;
+                  const maxW = Math.min(760, Math.max(320, window.innerWidth - 180));
+                  const nextW = Math.max(260, Math.min(maxW, Math.round(drag.startW + deltaX)));
+                  setRightPanelWidth(nextW);
+                }}
+                onPointerUp={(e) => {
+                  if (rightResizeRef.current) {
+                    try {
+                      localStorage.setItem('zotink_right_panel_width', String(rightPanelWidth));
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  rightResizeRef.current = null;
+                  setResizingRightPanel(false);
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                onPointerCancel={() => {
+                  rightResizeRef.current = null;
+                  setResizingRightPanel(false);
+                }}
+                style={{ touchAction: 'none' }}
+                className="group absolute inset-y-0 -left-2 z-40 flex w-4 cursor-col-resize items-center justify-center"
+              >
+                <div
+                  className={`h-14 w-1.5 rounded-full transition-colors ${
+                    resizingRightPanel
+                      ? 'bg-blue-600 shadow'
+                      : 'bg-slate-300/80 group-hover:bg-blue-500'
+                  }`}
+                />
+              </div>
+
+              <RightAssistantDrawer
+                paper={activePaper}
+                allAttachments={activePaperAttachments}
+                activeAttachmentKey={session.attachmentKey}
+                journalRank={activeJournalRank}
+                readingProgress={progressMap.get(session.attachmentKey)}
+                latestCustomFigure={latestCustomFigure}
+                paperNotes={paperNotes}
+                activeNoteId={activeNoteId}
+                onSelectActiveNote={(id) => setActiveNoteId(id)}
+                onNotesChange={setPaperNotes}
+                onDeleteNote={handleDeleteNote}
+                onAppendToActiveNote={handleAppendToActiveNote}
+                onSwitchAttachment={(att) => void handleOpenAttachment(activePaper, att)}
+                onOpenMarkdownAttachment={(att) => void handleOpenMarkdownAttachment(activePaper, att)}
+                onUpdateTitleTranslation={handleUpdateTitleTranslation}
+                onRequestManualFigureCapture={() => {
+                  setCaptureFigureNonce((n) => n + 1);
+                  if (window.innerWidth < 768) setRightPanelOpen(false);
+                }}
+                onRequestNoteScreenshot={() => {
+                  setCaptureNoteScreenshotNonce((n) => n + 1);
+                  if (window.innerWidth < 768) setRightPanelOpen(false);
+                }}
+                onRequestScreenshotTranslate={() => {
+                  setCaptureScreenshotTranslateNonce((n) => n + 1);
+                  if (window.innerWidth < 768) setRightPanelOpen(false);
+                }}
+                onCreateTextMarkFromTranslate={(type, pageIndex, text, rects, color) => {
+                  setCreateTextMarkRequest({
+                    type,
+                    pageIndex,
+                    text,
+                    rects,
+                    color,
+                    nonce: Date.now(),
+                  });
+                }}
+                onJumpToPage={(pageNumber, snippet) => {
+                  setJumpToPageRequest({ pageNumber, snippet, nonce: Date.now() });
+                  if (window.innerWidth < 768) setRightPanelOpen(false);
+                }}
+                pdfDoc={pdfDoc}
+                settings={settings}
+                activeTab={drawerTab}
+                onTabChange={setDrawerTab}
+                pendingQuote={pendingQuote}
+                onClearPendingQuote={() => setPendingQuote(null)}
+                latestSelectionQuote={latestSelectionQuote}
+                onClearLatestSelectionQuote={() => setLatestSelectionQuote(null)}
+                dockedSelection={dockedSelection}
+                dockedScreenshot={dockedScreenshot}
+                onOpenSettings={(tab) => openSettingsModal(tab || 'zotero')}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Two-Block Dual-PDF Picker Modal (Current Paper Attachments + Library with Collection Tree) */}
+      {splitPickerOpen && activePaper && session && (
+        <DualPdfPickerModal
+          currentPaper={activePaper}
+          activeAttachmentKey={session.attachmentKey}
+          currentPaperPdfs={activePaperPdfs}
+          collections={collections}
+          items={items}
+          loadingKey={loadingSplitKey}
+          onSelectAttachment={(title, att) => void handleOpenSecondaryAttachment(title, att)}
+          onImportLocalFile={async (file) => {
+            const buf = await file.arrayBuffer();
+            setSecondaryPdf({
+              title: file.name.replace(/\.pdf$/i, ''),
+              attachmentKey: `split_local_${Date.now()}`,
+              pdfData: buf,
+            });
+            setSplitPickerOpen(false);
+          }}
+          onClose={() => setSplitPickerOpen(false)}
+        />
+      )}
+
+      {/* Markdown Attachment Rendered Modal */}
+      {mdViewer && (
+        <MarkdownViewerModal
+          title={mdViewer.title}
+          content={mdViewer.content}
+          onClose={() => setMdViewer(null)}
+        />
+      )}
+
+      {/* App Settings Modal */}
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          initialTab={settingsInitialTab}
+          onSave={(next) => void handleUpdateSettings(next)}
+          onCacheCleared={() => void reloadLocalLibrary()}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+export default App;

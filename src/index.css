@@ -1,0 +1,345 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  canvas {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+/* Android / Tablet Safe Area helpers */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* PDF.js v4 official TextLayer alignment for crisp, accurate word/paragraph selection */
+.zotink-text-layer {
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  -webkit-text-size-adjust: none;
+  -moz-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+  --user-unit: 1;
+  --total-scale-factor: calc(var(--scale-factor, 1) * var(--user-unit));
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  z-index: 2;
+}
+
+.zotink-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.zotink-text-layer > span,
+.zotink-text-layer > br {
+  z-index: 1;
+}
+
+.zotink-text-layer span[role='img'] {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+.zotink-text-layer ::selection {
+  background: rgba(59, 130, 246, 0.28);
+}
+
+.zotink-text-layer br::selection {
+  background: transparent;
+}
+
+/* Dynamic anti-jump sentinel (repositioned next to active span during drag selection) */
+.zotink-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.zotink-text-layer.selecting .endOfContent {
+  top: 0;
+}
+
+.zotink-text-layer[data-main-rotation='90'] {
+  transform: rotate(90deg) translateY(-100%);
+}
+.zotink-text-layer[data-main-rotation='180'] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+.zotink-text-layer[data-main-rotation='270'] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+/* Subtle custom scrollbars for tablet landscape panels */
+.thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 9999px;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.65);
+}
+
+/* Markdown prose styling inside AI chat and notes preview */
+.md-prose h1 {
+  @apply text-lg font-bold mt-3 mb-1.5 text-slate-900;
+}
+.md-prose h2 {
+  @apply text-base font-bold mt-3 mb-1 text-slate-900;
+}
+.md-prose h3 {
+  @apply text-sm font-semibold mt-2 mb-1 text-slate-800;
+}
+.md-prose p {
+  @apply my-1.5 leading-relaxed;
+}
+.md-prose ul {
+  @apply list-disc pl-5 my-1.5 space-y-1;
+}
+.md-prose ol {
+  @apply list-decimal pl-5 my-1.5 space-y-1;
+}
+.md-prose blockquote {
+  @apply border-l-4 border-amber-400 bg-amber-50/70 pl-3 py-1 my-2 text-slate-700 italic rounded-r;
+}
+.md-prose code {
+  @apply bg-slate-100 text-rose-700 px-1 py-0.5 rounded text-xs font-mono;
+}
+.md-prose pre {
+  @apply bg-slate-900 text-slate-100 p-3 rounded-lg overflow-x-auto my-2 text-xs;
+}
+.md-prose pre code {
+  @apply bg-transparent text-inherit p-0;
+}
+.md-prose table {
+  @apply w-full border-collapse my-3 text-xs;
+}
+.md-prose th,
+.md-prose td {
+  @apply border border-slate-200 px-2.5 py-1.5 text-left;
+}
+.md-prose th {
+  @apply bg-slate-100 font-semibold text-slate-800;
+}
+.md-prose hr {
+  @apply my-3 border-slate-200;
+}
+.md-prose a {
+  @apply text-blue-600 underline;
+}
+.md-prose img {
+  @apply max-w-full rounded-lg my-2;
+}
+
+/* === True PDF Paper Background Tinting (multiply blends pure white paper to exact tint!) === */
+.pdf-paper-light {
+  background-color: #ffffff !important;
+}
+.pdf-paper-sepia {
+  background-color: #f3e8d2 !important;
+}
+.pdf-paper-green {
+  background-color: #d6ebd6 !important;
+}
+.pdf-paper-dark {
+  background-color: #1c222e !important;
+}
+
+.pdf-canvas-light {
+  filter: none;
+  mix-blend-mode: normal;
+}
+.pdf-canvas-sepia {
+  mix-blend-mode: multiply;
+  filter: contrast(0.96);
+}
+.pdf-canvas-green {
+  mix-blend-mode: multiply;
+  filter: contrast(0.95);
+}
+.pdf-canvas-dark {
+  mix-blend-mode: normal;
+  filter: invert(0.88) hue-rotate(180deg) contrast(0.94);
+}
+
+/* Citation source-trace locator flash animation */
+@keyframes zotinkLocatePulse {
+  0%, 100% {
+    background-color: rgba(251, 191, 36, 0.52);
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.85);
+  }
+  50% {
+    background-color: rgba(59, 130, 246, 0.35);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.9);
+  }
+}
+
+.zotink-locate-hit {
+  border-radius: 3px;
+  animation: zotinkLocatePulse 1s ease-in-out 4;
+}
+
+/* === Global UI Surface Themes (light / warm / dark) === */
+[data-ui-theme='warm'] body,
+[data-ui-theme='warm'] .bg-slate-50 {
+  background-color: #f6f0e2 !important;
+}
+[data-ui-theme='warm'] .bg-white,
+[data-ui-theme='warm'] .bg-white\/95,
+[data-ui-theme='warm'] .bg-white\/80 {
+  background-color: #fdfaf3 !important;
+}
+[data-ui-theme='warm'] .bg-slate-100 {
+  background-color: #eee6d4 !important;
+}
+[data-ui-theme='warm'] .border-slate-200,
+[data-ui-theme='warm'] .border-slate-200\/80 {
+  border-color: #e3d7be !important;
+}
+[data-ui-theme='warm'] .text-slate-900 {
+  color: #2b2217 !important;
+}
+
+[data-ui-theme='dark'] body,
+[data-ui-theme='dark'] .bg-slate-50,
+[data-ui-theme='dark'] .bg-slate-50\/80,
+[data-ui-theme='dark'] .bg-slate-50\/70,
+[data-ui-theme='dark'] .bg-slate-50\/60,
+[data-ui-theme='dark'] .bg-slate-50\/50 {
+  background-color: #10141c !important;
+}
+[data-ui-theme='dark'] .bg-white,
+[data-ui-theme='dark'] .bg-white\/95,
+[data-ui-theme='dark'] .bg-white\/80,
+[data-ui-theme='dark'] .bg-white\/70 {
+  background-color: #181e29 !important;
+}
+[data-ui-theme='dark'] .bg-slate-100,
+[data-ui-theme='dark'] .bg-slate-200\/70 {
+  background-color: #232b3a !important;
+}
+[data-ui-theme='dark'] .border-slate-200,
+[data-ui-theme='dark'] .border-slate-200\/80,
+[data-ui-theme='dark'] .border-slate-300 {
+  border-color: #2d3748 !important;
+}
+[data-ui-theme='dark'] .border-slate-100 {
+  border-color: #222a38 !important;
+}
+[data-ui-theme='dark'] .text-slate-900 {
+  color: #f1f5f9 !important;
+}
+[data-ui-theme='dark'] .text-slate-800 {
+  color: #e2e8f0 !important;
+}
+[data-ui-theme='dark'] .text-slate-700 {
+  color: #cbd5e1 !important;
+}
+[data-ui-theme='dark'] .text-slate-600,
+[data-ui-theme='dark'] .text-slate-500 {
+  color: #94a3b8 !important;
+}
+[data-ui-theme='dark'] input,
+[data-ui-theme='dark'] textarea,
+[data-ui-theme='dark'] select {
+  background-color: #131822 !important;
+  color: #e2e8f0 !important;
+  border-color: #334155 !important;
+}
+[data-ui-theme='dark'] .hover\:bg-slate-100:hover,
+[data-ui-theme='dark'] .hover\:bg-slate-200:hover {
+  background-color: #283244 !important;
+}
+
+/* === Global UI Accent Palettes === */
+[data-ui-accent='indigo'] { --accent-600: #4f46e5; --accent-700: #4338ca; --accent-50: #eef2ff; --accent-500: #6366f1; }
+[data-ui-accent='emerald'] { --accent-600: #059669; --accent-700: #047857; --accent-50: #ecfdf5; --accent-500: #10b981; }
+[data-ui-accent='amber'] { --accent-600: #d97706; --accent-700: #b45309; --accent-50: #fffbeb; --accent-500: #f59e0b; }
+[data-ui-accent='rose'] { --accent-600: #e11d48; --accent-700: #be123c; --accent-50: #fff1f2; --accent-500: #f43f5e; }
+[data-ui-accent='slate'] { --accent-600: #334155; --accent-700: #1e293b; --accent-50: #f1f5f9; --accent-500: #475569; }
+
+[data-ui-accent]:not([data-ui-accent='blue']) .bg-blue-600 {
+  background-color: var(--accent-600) !important;
+}
+[data-ui-accent]:not([data-ui-accent='blue']) .hover\:bg-blue-700:hover {
+  background-color: var(--accent-700) !important;
+}
+[data-ui-accent]:not([data-ui-accent='blue']) .text-blue-600,
+[data-ui-accent]:not([data-ui-accent='blue']) .text-blue-700 {
+  color: var(--accent-600) !important;
+}
+[data-ui-accent]:not([data-ui-accent='blue']) .bg-blue-50 {
+  background-color: var(--accent-50) !important;
+}
+[data-ui-accent]:not([data-ui-accent='blue']) .border-blue-500,
+[data-ui-accent]:not([data-ui-accent='blue']) .border-blue-600 {
+  border-color: var(--accent-500) !important;
+}
+[data-ui-theme='dark'] .bg-blue-50 {
+  background-color: rgba(59, 130, 246, 0.16) !important;
+}
+[data-ui-theme='dark'] .bg-indigo-50,
+[data-ui-theme='dark'] .bg-indigo-50\/80 {
+  background-color: rgba(99, 102, 241, 0.18) !important;
+}
+[data-ui-theme='dark'] .bg-emerald-50 {
+  background-color: rgba(16, 185, 129, 0.16) !important;
+}
+[data-ui-theme='dark'] .bg-rose-50 {
+  background-color: rgba(244, 63, 94, 0.16) !important;
+}
+[data-ui-theme='dark'] .bg-amber-50 {
+  background-color: rgba(245, 158, 11, 0.16) !important;
+}
+[data-ui-theme='dark'] .bg-sky-50 {
+  background-color: rgba(14, 165, 233, 0.16) !important;
+}
+[data-ui-theme='dark'] .bg-purple-50,
+[data-ui-theme='dark'] .bg-violet-50 {
+  background-color: rgba(139, 92, 246, 0.18) !important;
+}

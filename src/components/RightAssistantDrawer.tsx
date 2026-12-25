@@ -1,0 +1,2507 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
+import {
+  Bot,
+  Brain,
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CloudUpload,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  FilePlus2,
+  FileText,
+  Highlighter,
+  Image as ImageIcon,
+  ImagePlus,
+  Info,
+  Languages,
+  Loader2,
+  Lock,
+  MapPin,
+  MessageSquarePlus,
+  MoreHorizontal,
+  NotebookPen,
+  Paperclip,
+  Plus,
+  Send,
+  Sparkles,
+  Square,
+  Trash2,
+  Underline,
+  X,
+  ZoomIn,
+} from 'lucide-react';
+import {
+  ITEM_TYPE_LABELS,
+  ZOTERO_COLORS,
+  type AppSettings,
+  type ChatMessage,
+  type FigureKind,
+  type JournalBadge,
+  type JournalRankInfo,
+  type PaperNote,
+  type PdfFigureItem,
+  type ReadingProgress,
+  type ReasoningEffort,
+  type ZoteroItem,
+} from '../types';
+import {
+  deleteCustomFigure,
+  getChatHistory,
+  getCustomFiguresByAttachment,
+  getNotesByParent,
+  putNote,
+  saveChatHistory,
+} from '../services/db';
+import { LiveMarkdownEditor } from './LiveMarkdownEditor';
+import {
+  extractJournalBadges,
+  formatDisplayTag,
+  syncNoteToZotero,
+  uploadMarkdownNoteAsAttachment,
+} from '../services/zotero';
+import { EASYSCHOLAR_FIELD_LABELS } from '../services/easyscholar';
+import {
+  REASONING_EFFORT_OPTIONS,
+  getVerifiedVisionModels,
+  resolveAiEndpoint,
+  streamChatCompletion,
+  translateScreenshotWithAiStream,
+} from '../services/ai';
+import { TRANSLATOR_ENGINES, translateWithPlugin } from '../services/translator';
+import type { SettingsTab } from './SettingsModal';
+import {
+  extractDocumentFiguresAndTables,
+  extractFullPaperText,
+  renderFigureSnapshot,
+} from '../services/pdfExtract';
+
+export type DrawerTab = 'ai' | 'translate' | 'figures' | 'notes' | 'info';
+
+export interface DockedSelectionRequest {
+  text: string;
+  pageIndex: number;
+  rects: number[][];
+  nonce: number;
+}
+
+export interface DockedScreenshotRequest {
+  pageNumber: number;
+  imageUrl: string;
+  extractedText: string;
+  nonce: number;
+}
+
+interface RightAssistantDrawerProps {
+  paper: ZoteroItem;
+  allAttachments: ZoteroItem[];
+  activeAttachmentKey: string;
+  journalRank?: JournalRankInfo;
+  readingProgress?: ReadingProgress;
+  latestCustomFigure?: PdfFigureItem | null;
+  paperNotes: PaperNote[];
+  activeNoteId: string | null;
+  onSelectActiveNote: (id: string | null) => void;
+  onNotesChange: (next: PaperNote[]) => void;
+  onDeleteNote: (note: PaperNote) => Promise<void>;
+  onAppendToActiveNote: (markdownSnippet: string) => Promise<string>;
+  onSwitchAttachment: (att: ZoteroItem) => void;
+  onOpenMarkdownAttachment: (att: ZoteroItem) => void;
+  onUpdateTitleTranslation: (paper: ZoteroItem, translatedTitle: string) => Promise<void>;
+  onRequestManualFigureCapture: () => void;
+  onRequestNoteScreenshot: () => void;
+  onRequestScreenshotTranslate: () => void;
+  onCreateTextMarkFromTranslate?: (
+    type: 'highlight' | 'underline',
+    pageIndex: number,
+    text: string,
+    rects: number[][],
+    color: string,
+  ) => void;
+  onJumpToPage: (pageNumber: number, snippet?: string) => void;
+  pdfDoc: PDFDocumentProxy | null;
+  settings: AppSettings;
+  activeTab: DrawerTab;
+  onTabChange: (tab: DrawerTab) => void;
+  pendingQuote: { text: string; pageIndex: number; promptPrefix?: string; nonce: number } | null;
+  onClearPendingQuote: () => void;
+  latestSelectionQuote?: { text: string; pageIndex: number } | null;
+  onClearLatestSelectionQuote?: () => void;
+  dockedSelection?: DockedSelectionRequest | null;
+  dockedScreenshot?: DockedScreenshotRequest | null;
+  onOpenSettings: (initialTab?: SettingsTab) => void;
+}
+
+const QUICK_PROMPTS = [
+  '总结这篇论文的核心贡献、方法与实验结论',
+  '将这篇论文的研究背景、核心方法与实验结论整理写入 AI 笔记',
+  '列出文中的关键公式或技术方法并通俗解释',
+  '分析这篇论文的局限性与可改进方向，并追加到 AI 笔记',
+];
+
+interface AiNoteDirective {
+  action: 'create' | 'append' | 'replace';
+  title?: string;
+  content: string;
+}
+
+interface ParsedCitation {
+  pageNumber: number;
+  snippet: string;
+}
+
+function parseAiNoteDirective(rawText: string): {
+  cleanDisplay: string;
+  directive: AiNoteDirective | null;
+} {
+  const regex = /```zotink-note\s*\r?\n([\s\S]*?)```/i;
+  const match = rawText.match(regex);
+  if (!match) return { cleanDisplay: rawText, directive: null };
+  try {
+    const parsed = JSON.parse(match[1].trim()) as Partial<AiNoteDirective>;
+    if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
+      const action =
+        parsed.action === 'create' || parsed.action === 'replace' ? parsed.action : 'append';
+      const cleanDisplay = rawText.replace(regex, '').trim();
+      return {
+        cleanDisplay: cleanDisplay || '已按你的要求整理并写入 AI 自建笔记。',
+        directive: {
+          action,
+          title: typeof parsed.title === 'string' ? parsed.title.trim() : undefined,
+          content: parsed.content.trim(),
+        },
+      };
+    }
+  } catch {
+    // ignore malformed block
+  }
+  return { cleanDisplay: rawText, directive: null };
+}
+
+/**
+ * Extracts `[[p.N|snippet]]` or `[p.N]` / `[第N页]` source citations from AI answers
+ * and formats inline prose cleanly while collecting clickable jump chips.
+ */
+function extractSourceCitations(text: string): {
+  formattedMarkdown: string;
+  citations: ParsedCitation[];
+} {
+  const citations: ParsedCitation[] = [];
+  const seen = new Set<string>();
+
+  // 1. Rich structured citations: [[p.3|Attention is all you need]]
+  let formatted = text.replace(
+    /\[\[\s*(?:p\.?|page\s*|第)\s*(\d+)\s*页?\s*(?:\|\s*([^\]]+))?\]\]/gi,
+    (_full, pageStr: string, snip?: string) => {
+      const pageNumber = parseInt(pageStr, 10);
+      const snippet = (snip || '').trim();
+      if (pageNumber > 0) {
+        const dedupe = `${pageNumber}_${snippet.slice(0, 24).toLowerCase()}`;
+        if (!seen.has(dedupe)) {
+          seen.add(dedupe);
+          citations.push({ pageNumber, snippet });
+        }
+      }
+      return `\`[p.${pageStr}]\``;
+    },
+  );
+
+  // 2. Plain citations: [p.3] or [第3页]
+  const plainRegex = /\[\s*(?:p\.?|page\s*|第)\s*(\d+)\s*页?\s*\]/gi;
+  let m: RegExpExecArray | null;
+  while ((m = plainRegex.exec(formatted)) !== null) {
+    const pageNumber = parseInt(m[1], 10);
+    if (pageNumber > 0 && !citations.some((c) => c.pageNumber === pageNumber)) {
+      citations.push({ pageNumber, snippet: '' });
+    }
+  }
+
+  return { formattedMarkdown: formatted, citations };
+}
+
+function renderSafeMarkdown(md: string): string {
+  const html = marked.parse(md || '', { async: false, gfm: true, breaks: true }) as string;
+  return DOMPurify.sanitize(html);
+}
+
+function journalBadgeStyle(kind: JournalBadge['kind']): string {
+  switch (kind) {
+    case 'cas':
+      return 'bg-rose-50 text-rose-700 border border-rose-200/80';
+    case 'ccf':
+      return 'bg-purple-50 text-purple-700 border border-purple-200/80';
+    case 'jcr':
+      return 'bg-emerald-50 text-emerald-700 border border-emerald-200/80';
+    case 'if':
+      return 'bg-sky-50 text-sky-700 border border-sky-200/80 font-mono';
+    case 'index':
+      return 'bg-amber-50 text-amber-800 border border-amber-200/80';
+  }
+}
+
+function figureBadgeInfo(kind: FigureKind): { label: string; cls: string } {
+  switch (kind) {
+    case 'figure':
+      return { label: 'Figure', cls: 'bg-blue-50 text-blue-700' };
+    case 'table':
+      return { label: 'Table', cls: 'bg-emerald-50 text-emerald-700' };
+    case 'excerpt':
+      return { label: '文段', cls: 'bg-amber-50 text-amber-800' };
+    case 'custom':
+      return { label: '自选', cls: 'bg-violet-50 text-violet-700' };
+  }
+}
+
+export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
+  paper,
+  allAttachments,
+  activeAttachmentKey,
+  journalRank,
+  readingProgress,
+  latestCustomFigure,
+  paperNotes: notes,
+  activeNoteId,
+  onSelectActiveNote,
+  onNotesChange,
+  onDeleteNote,
+  onAppendToActiveNote,
+  onSwitchAttachment,
+  onOpenMarkdownAttachment,
+  onUpdateTitleTranslation,
+  onRequestManualFigureCapture,
+  onRequestNoteScreenshot,
+  onRequestScreenshotTranslate,
+  onCreateTextMarkFromTranslate,
+  onJumpToPage,
+  pdfDoc,
+  settings,
+  activeTab,
+  onTabChange,
+  pendingQuote,
+  onClearPendingQuote,
+  latestSelectionQuote,
+  onClearLatestSelectionQuote,
+  dockedSelection,
+  dockedScreenshot,
+  onOpenSettings,
+}) => {
+  // === 1. AI Chat State (Multi-Provider, Multi-Model, Thinking Effort, Source Trace) ===
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [attachedQuote, setAttachedQuote] = useState<{ text: string; pageIndex: number } | null>(null);
+  const [includeSelectionContext, setIncludeSelectionContext] = useState(false);
+  const [useFullText, setUseFullText] = useState(true);
+  const [sourceTraceEnabled, setSourceTraceEnabled] = useState(true);
+  const [allowAiNotes, setAllowAiNotes] = useState(true);
+
+  const [selectedProviderId, setSelectedProviderId] = useState<string>(
+    settings.ai.defaultProviderId || settings.ai.providers[0]?.id || '',
+  );
+  const [selectedModel, setSelectedModel] = useState<string>(
+    settings.ai.defaultModel || settings.ai.providers[0]?.models[0] || '',
+  );
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(
+    settings.ai.reasoningEffort || 'off',
+  );
+  const [expandedReasoningIds, setExpandedReasoningIds] = useState<Set<string>>(() => new Set());
+
+  const [fullTextCache, setFullTextCache] = useState<string>('');
+  const [extractingFullText, setExtractingFullText] = useState(false);
+  const [streamingChat, setStreamingChat] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement>(null);
+
+  // Sync default AI selection when settings change
+  useEffect(() => {
+    const resolved = resolveAiEndpoint(settings.ai);
+    if (!resolved) {
+      setSelectedProviderId('');
+      setSelectedModel('');
+      return;
+    }
+    const curExists = settings.ai.providers.some(
+      (p) => p.id === selectedProviderId && p.models.includes(selectedModel),
+    );
+    if (!curExists) {
+      setSelectedProviderId(resolved.provider.id);
+      setSelectedModel(resolved.model);
+    }
+  }, [settings.ai, selectedProviderId, selectedModel]);
+
+  // === 1.5 Docked Translation Tab State (Word + Screenshot VL OCR) ===
+  const verifiedVlModels = useMemo(() => getVerifiedVisionModels(settings.ai), [settings.ai]);
+  const [transSourceText, setTransSourceText] = useState('');
+  const [transSourcePage, setTransSourcePage] = useState<number | null>(null);
+  const [transSourceRects, setTransSourceRects] = useState<number[][]>([]);
+  const [transResult, setTransResult] = useState('');
+  const [transEngineLabel, setTransEngineLabel] = useState('');
+  const [transLoading, setTransLoading] = useState(false);
+  const [transError, setTransError] = useState<string | null>(null);
+  const dockedTransAbortRef = useRef<AbortController | null>(null);
+
+  const [dockedShotState, setDockedShotState] = useState<{
+    pageNumber: number;
+    imageUrl: string;
+    extractedText: string;
+    mode: 'plugin' | 'vision';
+    vlKey: string;
+    result: string;
+    loading: boolean;
+    error: string | null;
+    engineLabel: string;
+  } | null>(null);
+  const dockedShotAbortRef = useRef<AbortController | null>(null);
+  const [transToast, setTransToast] = useState<string | null>(null);
+
+  const showTransToast = (msg: string) => {
+    setTransToast(msg);
+    window.setTimeout(() => setTransToast((cur) => (cur === msg ? null : cur)), 2400);
+  };
+
+  const runDockedWordTranslate = async (text: string, forceAi = false) => {
+    const clean = text.trim();
+    if (!clean) return;
+    dockedTransAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    dockedTransAbortRef.current = ctrl;
+
+    const engine = forceAi ? 'ai' : settings.translator.engine || 'bing';
+    const meta = TRANSLATOR_ENGINES.find((e) => e.id === engine);
+    setTransEngineLabel(meta?.name.split('（')[0] || engine);
+    setTransResult('');
+    setTransError(null);
+    setTransLoading(true);
+    try {
+      await translateWithPlugin(settings, clean, {
+        paperTitle: paper.title,
+        mode: clean.length < 180 ? 'word' : 'paragraph',
+        overrideEngine: engine,
+        onDelta: (chunk) => setTransResult((prev) => prev + chunk),
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setTransError(err instanceof Error ? err.message : '翻译失败');
+      }
+    } finally {
+      setTransLoading(false);
+    }
+  };
+
+  const runDockedScreenshotTranslate = async (
+    shot: { pageNumber: number; imageUrl: string; extractedText: string; vlKey: string },
+    mode: 'plugin' | 'vision',
+  ) => {
+    dockedShotAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    dockedShotAbortRef.current = ctrl;
+
+    if (mode === 'plugin') {
+      const clean = shot.extractedText.trim();
+      const eng = settings.translator.engine || 'bing';
+      const meta = TRANSLATOR_ENGINES.find((e) => e.id === eng);
+      const engineLabel = `${meta?.name.split('（')[0] || eng} · 框内文本`;
+      if (!clean) {
+        setDockedShotState({
+          ...shot,
+          mode: 'plugin',
+          result: '',
+          loading: false,
+          error:
+            '框内未提取到文本层文字（可能为扫描件或纯图公式），请切换「VL 视觉 OCR」识图翻译。',
+          engineLabel,
+        });
+        return;
+      }
+      setDockedShotState({
+        ...shot,
+        mode: 'plugin',
+        result: '',
+        loading: true,
+        error: null,
+        engineLabel,
+      });
+      try {
+        let acc = '';
+        await translateWithPlugin(settings, clean, {
+          paperTitle: paper.title,
+          mode: clean.length < 180 ? 'word' : 'paragraph',
+          onDelta: (chunk) => {
+            acc += chunk;
+            setDockedShotState((cur) => (cur ? { ...cur, result: acc } : null));
+          },
+          signal: ctrl.signal,
+        });
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          setDockedShotState((cur) =>
+            cur ? { ...cur, error: err instanceof Error ? err.message : '翻译失败' } : null,
+          );
+        }
+      } finally {
+        setDockedShotState((cur) => (cur ? { ...cur, loading: false } : null));
+      }
+      return;
+    }
+
+    // Strict VL-only Vision OCR mode
+    const vlList = getVerifiedVisionModels(settings.ai);
+    if (vlList.length === 0) {
+      setDockedShotState({
+        ...shot,
+        mode: 'vision',
+        result: '',
+        loading: false,
+        error:
+          '未检测到已启用 VL 能力的模型。OCR 识图翻译仅允许使用已测试保存的 VL 模型，请前往「设置 → AI 模型」获取模型并完成 VL 检测。',
+        engineLabel: 'VL 视觉 OCR（未就绪）',
+      });
+      return;
+    }
+
+    const [pid, ...rest] = (shot.vlKey || '').split('::');
+    const mod = rest.join('::');
+    const picked =
+      vlList.find((e) => e.provider.id === pid && e.model === mod) || vlList[0];
+    const resolvedVlKey = `${picked.provider.id}::${picked.model}`;
+    const label = `VL OCR · ${picked.provider.name} / ${picked.model}`;
+
+    setDockedShotState({
+      ...shot,
+      vlKey: resolvedVlKey,
+      mode: 'vision',
+      result: '',
+      loading: true,
+      error: null,
+      engineLabel: label,
+    });
+    try {
+      let acc = '';
+      await translateScreenshotWithAiStream(
+        settings.ai,
+        shot.imageUrl,
+        {
+          paperTitle: paper.title,
+          extractedTextHint: shot.extractedText,
+          providerId: picked.provider.id,
+          model: picked.model,
+        },
+        (chunk) => {
+          acc += chunk;
+          setDockedShotState((cur) => (cur ? { ...cur, result: acc } : null));
+        },
+        ctrl.signal,
+      );
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setDockedShotState((cur) =>
+          cur ? { ...cur, error: err instanceof Error ? err.message : 'VL 识图翻译失败' } : null,
+        );
+      }
+    } finally {
+      setDockedShotState((cur) => (cur ? { ...cur, loading: false } : null));
+    }
+  };
+
+  // Sync incoming PDF text selection into the docked Translate tab
+  useEffect(() => {
+    if (!dockedSelection) return;
+    setTransSourceText(dockedSelection.text);
+    setTransSourcePage(dockedSelection.pageIndex);
+    setTransSourceRects(dockedSelection.rects);
+    if (activeTab === 'translate') {
+      void runDockedWordTranslate(dockedSelection.text, false);
+    }
+  }, [dockedSelection]);
+
+  // Sync incoming PDF screenshot capture into the docked Translate tab
+  useEffect(() => {
+    if (!dockedScreenshot) return;
+    const vlList = getVerifiedVisionModels(settings.ai);
+    const defaultVlKey = vlList[0] ? `${vlList[0].provider.id}::${vlList[0].model}` : '';
+    const defaultMode: 'plugin' | 'vision' =
+      vlList.length > 0 && !dockedScreenshot.extractedText.trim()
+        ? 'vision'
+        : dockedScreenshot.extractedText.trim()
+          ? 'plugin'
+          : 'vision';
+    void runDockedScreenshotTranslate(
+      {
+        pageNumber: dockedScreenshot.pageNumber,
+        imageUrl: dockedScreenshot.imageUrl,
+        extractedText: dockedScreenshot.extractedText,
+        vlKey: defaultVlKey,
+      },
+      defaultMode,
+    );
+  }, [dockedScreenshot]);
+
+  // === 2. Figures / Tables / Excerpts / Custom Clips State ===
+  const [autoFigures, setAutoFigures] = useState<PdfFigureItem[]>([]);
+  const [manualFigures, setManualFigures] = useState<PdfFigureItem[]>([]);
+  const [loadingFigures, setLoadingFigures] = useState(false);
+  const [figureFilter, setFigureFilter] = useState<'all' | 'figure' | 'table' | 'excerpt' | 'custom'>('all');
+  const [zoomedFigure, setZoomedFigure] = useState<PdfFigureItem | null>(null);
+
+  // === 3. Zotero Notes UI State ===
+  const [noteEditing, setNoteEditing] = useState(false);
+  const [newNoteMenuOpen, setNewNoteMenuOpen] = useState(false);
+  const [moreNoteMenuOpen, setMoreNoteMenuOpen] = useState(false);
+  const [syncingNote, setSyncingNote] = useState(false);
+  const [uploadingMd, setUploadingMd] = useState(false);
+  const [noteStatusMsg, setNoteStatusMsg] = useState<string | null>(null);
+  const [chatToast, setChatToast] = useState<string | null>(null);
+
+  // === 4. Item Info Tab State ===
+  const [translatingTitle, setTranslatingTitle] = useState(false);
+  const [translatedAbstract, setTranslatedAbstract] = useState('');
+  const [translatingAbstract, setTranslatingAbstract] = useState(false);
+
+  const journalInfo = useMemo(
+    () => extractJournalBadges(paper, journalRank),
+    [paper, journalRank],
+  );
+
+  const figures = useMemo(() => [...manualFigures, ...autoFigures], [manualFigures, autoFigures]);
+
+  const filteredFigures = useMemo(() => {
+    return figures.filter((item) => {
+      if (figureFilter === 'all') return true;
+      const itemKinds = item.kinds && item.kinds.length > 0 ? item.kinds : [item.kind];
+      if (figureFilter === 'custom') {
+        return Boolean(item.isManual) || itemKinds.includes('custom');
+      }
+      return itemKinds.includes(figureFilter);
+    });
+  }, [figures, figureFilter]);
+
+  // Load persisted chat when paper changes
+  useEffect(() => {
+    setFullTextCache('');
+    setTranslatedAbstract('');
+    setNoteEditing(false);
+    setAttachedQuote(null);
+    setIncludeSelectionContext(false);
+    getChatHistory(paper.key).then(setMessages);
+  }, [paper.key]);
+
+  // Handle explicit "问 AI" button click from PDF selection or screenshot translator
+  useEffect(() => {
+    if (!pendingQuote) return;
+    setAttachedQuote({ text: pendingQuote.text, pageIndex: pendingQuote.pageIndex });
+    setIncludeSelectionContext(true);
+    if (pendingQuote.promptPrefix) {
+      setChatInput(pendingQuote.promptPrefix);
+    }
+    onTabChange('ai');
+    onClearPendingQuote();
+  }, [pendingQuote, onTabChange, onClearPendingQuote]);
+
+  // Auto-surface latest PDF selected excerpt as an opt-in context checkbox in AI chat
+  useEffect(() => {
+    if (!latestSelectionQuote) return;
+    setAttachedQuote({
+      text: latestSelectionQuote.text,
+      pageIndex: latestSelectionQuote.pageIndex,
+    });
+  }, [latestSelectionQuote]);
+
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, streamingChat]);
+
+  // Load persisted manually-captured clips for this PDF attachment
+  useEffect(() => {
+    getCustomFiguresByAttachment(activeAttachmentKey).then((list) => {
+      setManualFigures(list.sort((a, b) => a.pageNumber - b.pageNumber));
+    });
+  }, [activeAttachmentKey]);
+
+  useEffect(() => {
+    if (latestCustomFigure && latestCustomFigure.attachmentKey === activeAttachmentKey) {
+      setManualFigures((prev) => {
+        if (prev.some((x) => x.id === latestCustomFigure.id)) return prev;
+        return [latestCustomFigure, ...prev];
+      });
+    }
+  }, [latestCustomFigure, activeAttachmentKey]);
+
+  // Auto-extract Figures & Tables when switching to Figures tab
+  useEffect(() => {
+    setAutoFigures([]);
+  }, [pdfDoc]);
+
+  useEffect(() => {
+    if (activeTab !== 'figures' || !pdfDoc || autoFigures.length > 0) return;
+    let cancelled = false;
+    setLoadingFigures(true);
+
+    const run = async () => {
+      const list = await extractDocumentFiguresAndTables(pdfDoc);
+      if (cancelled) return;
+      setAutoFigures(list);
+      setLoadingFigures(false);
+
+      for (const item of list) {
+        if (cancelled) break;
+        try {
+          const url = await renderFigureSnapshot(pdfDoc, item);
+          if (cancelled || !url) continue;
+          setAutoFigures((prev) =>
+            prev.map((x) => (x.id === item.id ? { ...x, previewDataUrl: url } : x)),
+          );
+        } catch {
+          // ignore snapshot error
+        }
+      }
+    };
+
+    run().catch(() => {
+      if (!cancelled) setLoadingFigures(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, pdfDoc, autoFigures.length]);
+
+  const ensureFullPaperText = async (): Promise<string> => {
+    if (fullTextCache) return fullTextCache;
+    if (!pdfDoc) return paper.abstractNote || '';
+    setExtractingFullText(true);
+    try {
+      const extracted = await extractFullPaperText(pdfDoc, 45000);
+      setFullTextCache(extracted);
+      return extracted;
+    } finally {
+      setExtractingFullText(false);
+    }
+  };
+
+  /**
+   * STRICT SANDBOXED AI NOTE WRITER:
+   * AI may ONLY create/append/replace notes with `authorType === 'ai'`.
+   * User-authored notes (`authorType === 'user'`) are structurally unreachable.
+   */
+  const executeSandboxedAiNoteDirective = async (
+    directive: AiNoteDirective,
+  ): Promise<string> => {
+    const currentNotes = await getNotesByParent(paper.key);
+    const aiOwnedNotes = currentNotes
+      .filter((n) => n.authorType === 'ai')
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+
+    let target: PaperNote | undefined;
+    if (directive.action !== 'create') {
+      if (directive.title) {
+        target = aiOwnedNotes.find((n) => n.title === directive.title);
+      }
+      target = target || aiOwnedNotes[0];
+    }
+
+    let savedNote: PaperNote;
+    let verb = '';
+    if (!target || directive.action === 'create') {
+      const title = directive.title || `AI 精读笔记 · ${paper.title.slice(0, 22)}`;
+      savedNote = {
+        id: `ai_note_${Date.now()}`,
+        parentItemKey: paper.key,
+        title,
+        markdown: `# ${title}\n\n${directive.content}`,
+        html: '',
+        authorType: 'ai',
+        syncStatus: 'pending_create',
+        updatedAt: Date.now(),
+      };
+      verb = '已新建 AI 自建笔记';
+    } else if (directive.action === 'replace') {
+      savedNote = {
+        ...target,
+        authorType: 'ai',
+        title: directive.title || target.title,
+        markdown: directive.content,
+        syncStatus: target.zoteroKey ? 'pending_update' : 'pending_create',
+        updatedAt: Date.now(),
+      };
+      verb = '已更新 AI 自建笔记';
+    } else {
+      savedNote = {
+        ...target,
+        authorType: 'ai',
+        markdown: `${target.markdown.trimEnd()}\n\n${directive.content}`,
+        syncStatus: target.zoteroKey ? 'pending_update' : 'pending_create',
+        updatedAt: Date.now(),
+      };
+      verb = '已追加写入 AI 自建笔记';
+    }
+
+    await putNote(savedNote);
+    const updatedList = notes.some((x) => x.id === savedNote.id)
+      ? notes.map((x) => (x.id === savedNote.id ? savedNote : x))
+      : [savedNote, ...notes];
+    onNotesChange(updatedList);
+    onSelectActiveNote(savedNote.id);
+    return `${verb}《${savedNote.title}》`;
+  };
+
+  const handleSendChat = async (overridePrompt?: string) => {
+    const question = (overridePrompt ?? chatInput).trim();
+    const activeQuote = includeSelectionContext ? attachedQuote : null;
+    if (!question && !activeQuote) return;
+
+    const resolved = resolveAiEndpoint(settings.ai, {
+      providerId: selectedProviderId,
+      model: selectedModel,
+    });
+    if (!resolved || !resolved.model.trim()) {
+      setChatError('尚未配置 AI 供应商或模型，请先打开「设置 → AI 模型」添加。');
+      return;
+    }
+    const { provider, model } = resolved;
+
+    if (
+      !provider.apiKey.trim() &&
+      !provider.baseUrl.includes('127.0.0.1') &&
+      !provider.baseUrl.includes('localhost')
+    ) {
+      setChatError(`尚未配置「${provider.name}」的 API Key，请先打开设置 → AI 模型填写。`);
+      return;
+    }
+
+    setChatError(null);
+    const userMsg: ChatMessage = {
+      id: `m_${Date.now()}_u`,
+      role: 'user',
+      content: question || '请结合论文上下文解释上面这段内容。',
+      quote: activeQuote?.text,
+      pageIndex: activeQuote?.pageIndex,
+      createdAt: Date.now(),
+    };
+
+    const assistantId = `m_${Date.now()}_a`;
+    const placeholderAssistant: ChatMessage = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      reasoning: '',
+      modelLabel: `${provider.name} · ${model}`,
+      createdAt: Date.now(),
+    };
+
+    const nextHistory = [...messages, userMsg, placeholderAssistant];
+    setMessages(nextHistory);
+    setChatInput('');
+    setIncludeSelectionContext(false);
+    setStreamingChat(true);
+
+    chatAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    chatAbortRef.current = ctrl;
+
+    try {
+      let paperContext = `论文标题：${paper.title}\n`;
+      if (paper.publicationTitle) paperContext += `期刊/会议：${paper.publicationTitle}\n`;
+      if (paper.date) paperContext += `日期：${paper.date}\n`;
+      if (useFullText && pdfDoc) {
+        const full = await ensureFullPaperText();
+        paperContext += `\n以下是论文提取全文（每页以 [第 N 页] 标注）：\n${full}`;
+      } else if (paper.abstractNote) {
+        paperContext += `\n摘要：${paper.abstractNote}`;
+      }
+
+      let extraRules = '';
+      if (sourceTraceEnabled) {
+        extraRules += `\n\n【原文追溯标注要求】\n你的每个核心论断如果来自论文正文，请在句末用精确格式标注页码及4~10个字的原文定位关键词，格式为：[[p.页码|原文短语]]（例如：[[p.3|multi-head attention allows]] 或 [[p.5|Table 2 shows]]）。不要编造页码，只标注真实在对应页码出现的内容。`;
+      }
+
+      if (allowAiNotes) {
+        const aiNotesList = notes.filter((n) => n.authorType === 'ai').map((n) => n.title);
+        extraRules += `\n\n【AI 笔记写入权限说明】\n你只能操作“AI 自建笔记”（绝不能修改用户自己的笔记）。当用户要求写入/整理/更新笔记时，请在回答末尾附带代码块：\n\`\`\`zotink-note\n{"action":"append","title":"AI 精读笔记","content":"Markdown 正文"}\n\`\`\`\naction 可为 "append"、"create" 或 "replace"。当前 AI 笔记：${
+          aiNotesList.length > 0 ? aiNotesList.join('、') : '暂无（写入时自动新建）'
+        }。普通问答不要输出该代码块。`;
+      }
+
+      const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+        {
+          role: 'system',
+          content: `${settings.ai.systemPrompt}${extraRules}\n\n${paperContext}`,
+        },
+      ];
+
+      const recent = messages.slice(-8);
+      for (const m of recent) {
+        const content = m.quote
+          ? `[引用第 ${(m.pageIndex ?? 0) + 1} 页文段]：\n"${m.quote}"\n\n问题：${m.content}`
+          : m.content;
+        apiMessages.push({ role: m.role, content });
+      }
+
+      const currentUserContent = userMsg.quote
+        ? `[引用第 ${(userMsg.pageIndex ?? 0) + 1} 页文段]：\n"${userMsg.quote}"\n\n问题：${userMsg.content}`
+        : userMsg.content;
+      apiMessages.push({ role: 'user', content: currentUserContent });
+
+      let accContent = '';
+      let accReasoning = '';
+
+      await streamChatCompletion(
+        settings.ai,
+        apiMessages,
+        (delta) => {
+          accContent += delta;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, content: accContent } : m)),
+          );
+        },
+        {
+          providerId: selectedProviderId,
+          model: selectedModel,
+          reasoningEffort,
+          onReasoningDelta: (rDelta) => {
+            accReasoning += rDelta;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, reasoning: accReasoning } : m)),
+            );
+          },
+          signal: ctrl.signal,
+        },
+      );
+
+      let finalContent = accContent || '（模型未返回内容）';
+      let aiNoteActionSummary: string | undefined;
+
+      if (allowAiNotes) {
+        const { cleanDisplay, directive } = parseAiNoteDirective(finalContent);
+        if (directive) {
+          finalContent = cleanDisplay;
+          aiNoteActionSummary = await executeSandboxedAiNoteDirective(directive);
+        }
+      }
+
+      const finalList = nextHistory.map((m) =>
+        m.id === assistantId
+          ? {
+              ...m,
+              content: finalContent,
+              reasoning: accReasoning || undefined,
+              aiNoteActionSummary,
+            }
+          : m,
+      );
+      setMessages(finalList);
+      await saveChatHistory(paper.key, finalList);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        const msg = err instanceof Error ? err.message : '对话请求失败';
+        setChatError(msg);
+        setMessages((prev) => prev.filter((m) => m.id !== assistantId || m.content.length > 0));
+      }
+    } finally {
+      setStreamingChat(false);
+    }
+  };
+
+  // === Notes Actions ===
+  const activeNote = useMemo(
+    () => notes.find((n) => n.id === activeNoteId) || null,
+    [notes, activeNoteId],
+  );
+
+  const handleCreateNote = async (authorType: 'user' | 'ai' = 'user') => {
+    setNewNoteMenuOpen(false);
+    const newNote: PaperNote = {
+      id: `${authorType === 'ai' ? 'ai_note' : 'note'}_${Date.now()}`,
+      parentItemKey: paper.key,
+      title:
+        authorType === 'ai'
+          ? `AI 精读笔记 · ${paper.title.slice(0, 22)}`
+          : `${paper.title.slice(0, 28)} · 我的笔记`,
+      markdown:
+        authorType === 'ai'
+          ? `# AI 精读笔记 · ${paper.title}\n\n`
+          : `# ${paper.title}\n\n## 核心要点\n- \n\n## 个人思考\n`,
+      html: '',
+      authorType,
+      syncStatus: 'pending_create',
+      updatedAt: Date.now(),
+    };
+    await putNote(newNote);
+    onNotesChange([newNote, ...notes]);
+    onSelectActiveNote(newNote.id);
+    setNoteEditing(true);
+  };
+
+  const handleUpdateNoteMarkdown = async (md: string) => {
+    if (!activeNote) return;
+    const firstLine = md.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || activeNote.title || '阅读笔记';
+    const updated: PaperNote = {
+      ...activeNote,
+      title: firstLine.replace(/^#+\s*/, '').slice(0, 50),
+      markdown: md,
+      syncStatus: activeNote.zoteroKey ? 'pending_update' : 'pending_create',
+      updatedAt: Date.now(),
+    };
+    onNotesChange(notes.map((n) => (n.id === updated.id ? updated : n)));
+    await putNote(updated);
+  };
+
+  const handleSyncNoteToZotero = async () => {
+    if (!activeNote) return;
+    setSyncingNote(true);
+    setNoteStatusMsg(null);
+    try {
+      const saved = await syncNoteToZotero(settings, activeNote);
+      onNotesChange(notes.map((n) => (n.id === saved.id ? saved : n)));
+      setNoteStatusMsg('已保存到 Zotero（可在电脑端 Zotero 条目下直接查看与编辑）');
+    } catch (err) {
+      setNoteStatusMsg(err instanceof Error ? err.message : '同步失败');
+    } finally {
+      setSyncingNote(false);
+    }
+  };
+
+  const handleUploadNoteAsMdAttachment = async () => {
+    if (!activeNote) return;
+    setMoreNoteMenuOpen(false);
+    setUploadingMd(true);
+    setNoteStatusMsg(null);
+    try {
+      const res = await uploadMarkdownNoteAsAttachment(
+        settings,
+        paper.key,
+        activeNote.title,
+        activeNote.markdown,
+      );
+      setNoteStatusMsg(`已另存为 .md 文件附件（${res.filename}）并上传至 WebDAV`);
+    } catch (err) {
+      setNoteStatusMsg(err instanceof Error ? err.message : '上传附件失败');
+    } finally {
+      setUploadingMd(false);
+    }
+  };
+
+  const handleDownloadNoteMd = () => {
+    if (!activeNote) return;
+    setMoreNoteMenuOpen(false);
+    const blob = new Blob([activeNote.markdown], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeNote.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setNoteStatusMsg('已下载 .md 文件到本机');
+  };
+
+  const toggleReasoningExpand = (id: string) => {
+    setExpandedReasoningIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  return (
+    <aside className="flex h-full flex-col border-l border-slate-200 bg-white safe-top safe-bottom">
+      {/* 5 Clean Drawer Tabs (AI / 翻译 / 图表 / 笔记 / 条目) */}
+      <div className="flex items-center border-b border-slate-200 bg-slate-50/80 px-1 pt-2">
+        <button
+          onClick={() => onTabChange('ai')}
+          className={`flex flex-1 items-center justify-center gap-1 border-b-2 pb-2.5 pt-1 text-xs font-semibold transition whitespace-nowrap ${
+            activeTab === 'ai'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <Bot className="h-3.5 w-3.5 shrink-0" />
+          <span>AI</span>
+        </button>
+        <button
+          onClick={() => onTabChange('translate')}
+          className={`flex flex-1 items-center justify-center gap-1 border-b-2 pb-2.5 pt-1 text-xs font-semibold transition whitespace-nowrap ${
+            activeTab === 'translate'
+              ? 'border-sky-600 text-sky-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+          title="划词翻译与截图 OCR 翻译（选中展示此页签时，划词默认不再弹窗）"
+        >
+          <Languages className="h-3.5 w-3.5 shrink-0" />
+          <span>翻译</span>
+        </button>
+        <button
+          onClick={() => onTabChange('figures')}
+          className={`flex flex-1 items-center justify-center gap-1 border-b-2 pb-2.5 pt-1 text-xs font-semibold transition whitespace-nowrap ${
+            activeTab === 'figures'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+          <span>图表</span>
+        </button>
+        <button
+          onClick={() => onTabChange('notes')}
+          className={`flex flex-1 items-center justify-center gap-1 border-b-2 pb-2.5 pt-1 text-xs font-semibold transition whitespace-nowrap ${
+            activeTab === 'notes'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <NotebookPen className="h-3.5 w-3.5 shrink-0" />
+          <span>笔记</span>
+        </button>
+        <button
+          onClick={() => onTabChange('info')}
+          className={`flex flex-1 items-center justify-center gap-1 border-b-2 pb-2.5 pt-1 text-xs font-semibold transition whitespace-nowrap ${
+            activeTab === 'info'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <Info className="h-3.5 w-3.5 shrink-0" />
+          <span>条目</span>
+        </button>
+      </div>
+
+      {/* === TAB 1: AI CHAT (Multi-Model, Thinking Effort, Source Trace, AI Notes) === */}
+      {activeTab === 'ai' && (
+        <div className="flex flex-1 flex-col overflow-hidden">
+          {/* Compact AI Controls Row 1: Model Picker + Thinking Effort */}
+          <div className="flex items-center gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2.5 py-1.5 text-[11px]">
+            <select
+              value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
+              onChange={(e) => {
+                if (!e.target.value) return;
+                const [pid, ...rest] = e.target.value.split('::');
+                setSelectedProviderId(pid);
+                setSelectedModel(rest.join('::'));
+              }}
+              className="flex-1 min-w-0 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+              title="切换当前对话使用的 AI 供应商与模型"
+            >
+              {settings.ai.providers.every((p) => p.models.length === 0) ? (
+                <option value="">未配置 AI 模型（请点管理模型）</option>
+              ) : (
+                settings.ai.providers.map((p) =>
+                  p.models.length > 0 ? (
+                    <optgroup key={p.id} label={p.name}>
+                      {p.models.map((m) => (
+                        <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                          {m} ({p.name})
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null,
+                )
+              )}
+            </select>
+
+            <div className="flex items-center gap-1 shrink-0 rounded-lg border border-slate-200 bg-white px-1.5 py-1">
+              <Brain className="h-3 w-3 text-violet-600" />
+              <select
+                value={reasoningEffort}
+                onChange={(e) => setReasoningEffort(e.target.value as ReasoningEffort)}
+                className="bg-transparent text-[11px] text-slate-700 focus:outline-none"
+                title="选择思考强度"
+              >
+                {REASONING_EFFORT_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Compact AI Controls Row 2: Context, Source Trace, AI Notes, Clear */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/40 px-3 py-1.5 text-[11px] text-slate-600">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="flex items-center gap-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useFullText}
+                  onChange={(e) => setUseFullText(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                <span>全文</span>
+              </label>
+              <label
+                className="flex items-center gap-1 cursor-pointer"
+                title="开启后 AI 会在结论中标注页码与原文定位词，点击即可跳转并高亮原文"
+              >
+                <input
+                  type="checkbox"
+                  checked={sourceTraceEnabled}
+                  onChange={(e) => setSourceTraceEnabled(e.target.checked)}
+                  className="rounded border-slate-300 text-amber-600"
+                />
+                <span className="text-amber-700 font-medium">原文追溯</span>
+              </label>
+              <label
+                className="flex items-center gap-1 cursor-pointer"
+                title="允许 AI 按指令写入 AI 自建笔记（严格隔离，绝不修改用户笔记）"
+              >
+                <input
+                  type="checkbox"
+                  checked={allowAiNotes}
+                  onChange={(e) => setAllowAiNotes(e.target.checked)}
+                  className="rounded border-slate-300 text-violet-600"
+                />
+                <span className="text-violet-700 font-medium">可写AI笔记</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              {messages.length > 0 && (
+                <button
+                  onClick={() => {
+                    setMessages([]);
+                    void saveChatHistory(paper.key, []);
+                  }}
+                  className="text-slate-400 hover:text-rose-600"
+                  title="清空对话"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button onClick={() => onOpenSettings('ai')} className="text-blue-600 hover:underline">
+                管理模型
+              </button>
+            </div>
+          </div>
+
+          {/* Message List */}
+          <div className="flex-1 overflow-y-auto thin-scroll p-3 space-y-3">
+            {messages.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-center">
+                <Sparkles className="mx-auto h-6 w-6 text-violet-500" />
+                <p className="mt-2 text-xs font-semibold text-slate-700">
+                  全文问答 · 原文页码追溯 · 选段精准提问
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  开启「原文追溯」后点击回答下方页码胶囊即可直接跳转并高亮 PDF 原句：
+                </p>
+                <div className="mt-3 flex flex-col gap-1.5 text-left">
+                  {QUICK_PROMPTS.map((q) => (
+                    <button
+                      key={q}
+                      onClick={() => void handleSendChat(q)}
+                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 hover:border-blue-300 hover:bg-blue-50/50 transition"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map((msg, msgIdx) => {
+              const parsed =
+                msg.role === 'assistant'
+                  ? extractSourceCitations(msg.content || '')
+                  : { formattedMarkdown: msg.content, citations: [] };
+              const reasoningExpanded = expandedReasoningIds.has(msg.id);
+              const prevUserMsg =
+                msg.role === 'assistant' && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'
+                  ? messages[msgIdx - 1]
+                  : null;
+
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                >
+                  <div
+                    className={`max-w-[95%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'bg-blue-600 text-white'
+                        : 'border border-slate-200 bg-slate-50 text-slate-800'
+                    }`}
+                  >
+                    {msg.quote && (
+                      <div
+                        className={`mb-2 rounded-lg border-l-2 px-2 py-1 text-[11px] ${
+                          msg.role === 'user'
+                            ? 'border-blue-200 bg-blue-700/60 text-blue-50'
+                            : 'border-amber-400 bg-amber-50 text-slate-600'
+                        }`}
+                      >
+                        <div className="font-semibold opacity-80">
+                          引用第 {(msg.pageIndex ?? 0) + 1} 页：
+                        </div>
+                        <div className="line-clamp-3">{msg.quote}</div>
+                      </div>
+                    )}
+
+                    {/* Collapsible Thinking / Reasoning Trace */}
+                    {msg.role === 'assistant' && msg.reasoning && (
+                      <div className="mb-2 rounded-xl border border-violet-200/80 bg-violet-50/50 overflow-hidden">
+                        <button
+                          onClick={() => toggleReasoningExpand(msg.id)}
+                          className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-violet-700"
+                        >
+                          <span className="flex items-center gap-1">
+                            <Brain className="h-3 w-3" />
+                            <span>思考过程</span>
+                          </span>
+                          {reasoningExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        {reasoningExpanded && (
+                          <div className="border-t border-violet-200/60 px-2.5 py-2 text-[11px] text-slate-600 whitespace-pre-wrap max-h-48 overflow-y-auto thin-scroll">
+                            {msg.reasoning}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {msg.role === 'assistant' ? (
+                      <div
+                        className="md-prose"
+                        dangerouslySetInnerHTML={{
+                          __html: renderSafeMarkdown(parsed.formattedMarkdown || '...'),
+                        }}
+                      />
+                    ) : (
+                      <div className="whitespace-pre-wrap">{msg.content}</div>
+                    )}
+
+                    {/* Clickable Source-Trace Citation Chips */}
+                    {msg.role === 'assistant' && parsed.citations.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-200/80 pt-2">
+                        <span className="text-[10px] font-semibold text-slate-400 self-center">
+                          原文追溯：
+                        </span>
+                        {parsed.citations.map((cit, idx) => (
+                          <button
+                            key={idx}
+                            onClick={() => onJumpToPage(cit.pageNumber, cit.snippet)}
+                            title={
+                              cit.snippet
+                                ? `跳转到第 ${cit.pageNumber} 页并高亮定位：“${cit.snippet}”`
+                                : `跳转到第 ${cit.pageNumber} 页`
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100 transition max-w-[220px]"
+                          >
+                            <MapPin className="h-2.5 w-2.5 shrink-0 text-amber-600" />
+                            <span className="shrink-0 font-mono">p.{cit.pageNumber}</span>
+                            {cit.snippet && (
+                              <span className="truncate opacity-80">“{cit.snippet}”</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {msg.aiNoteActionSummary && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 rounded-xl border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-[11px] text-violet-800 max-w-[95%]">
+                      <span>✨ {msg.aiNoteActionSummary}</span>
+                      <button
+                        onClick={() => {
+                          setNoteEditing(false);
+                          onTabChange('notes');
+                        }}
+                        className="shrink-0 font-semibold text-violet-700 underline"
+                      >
+                        查看笔记
+                      </button>
+                    </div>
+                  )}
+
+                  {msg.role === 'assistant' && msg.content && !streamingChat && (
+                    <div className="mt-1 flex flex-wrap items-center gap-3 px-1 text-[10px] text-slate-400">
+                      {msg.modelLabel && <span>{msg.modelLabel}</span>}
+                      <button
+                        onClick={async () => {
+                          const qaBlock = prevUserMsg
+                            ? `\n### AI 问答：${prevUserMsg.content.slice(0, 48)}\n${
+                                prevUserMsg.quote ? `> ${prevUserMsg.quote}\n\n` : ''
+                              }${parsed.formattedMarkdown}\n`
+                            : `\n### AI 解答摘录\n${parsed.formattedMarkdown}\n`;
+                          const targetTitle = await onAppendToActiveNote(qaBlock);
+                          setChatToast(`已导入至活跃笔记《${targetTitle}》`);
+                          window.setTimeout(() => setChatToast(null), 2600);
+                        }}
+                        className="inline-flex items-center gap-0.5 font-medium text-blue-600 hover:underline"
+                        title={
+                          activeNote
+                            ? `将此条 AI 问答导入当前活跃笔记《${activeNote.title}》`
+                            : '导入到笔记（当前无笔记将自动新建）'
+                        }
+                      >
+                        <NotebookPen className="h-3 w-3" />
+                        <span>
+                          导入到笔记{activeNote ? `(${activeNote.title.slice(0, 10)})` : ''}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {extractingFullText && (
+              <div className="flex items-center gap-2 text-xs text-blue-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>正在提取论文全文上下文...</span>
+              </div>
+            )}
+
+            {chatToast && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-700">
+                ✓ {chatToast}
+              </div>
+            )}
+
+            {chatError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-700">
+                {chatError}
+              </div>
+            )}
+            <div ref={chatBottomRef} />
+          </div>
+
+          {/* Input Box */}
+          <div className="border-t border-slate-200 bg-white p-2.5">
+            {attachedQuote && (
+              <div
+                className={`mb-2 flex items-start justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] transition ${
+                  includeSelectionContext
+                    ? 'border-violet-300 bg-violet-50 text-violet-900'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                }`}
+              >
+                <label className="flex flex-1 min-w-0 items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeSelectionContext}
+                    onChange={(e) => setIncludeSelectionContext(e.target.checked)}
+                    className="mt-0.5 rounded border-violet-300 text-violet-600 focus:ring-violet-500"
+                  />
+                  <div className="min-w-0">
+                    <span className="font-semibold">
+                      {includeSelectionContext
+                        ? `已勾选带入划词上下文（第 ${attachedQuote.pageIndex + 1} 页）：`
+                        : `带入划词上下文（第 ${attachedQuote.pageIndex + 1} 页 · 勾选后针对此段对话）：`}
+                    </span>
+                    <p
+                      className={`line-clamp-2 ${
+                        includeSelectionContext ? 'text-violet-700' : 'text-slate-500'
+                      }`}
+                    >
+                      {attachedQuote.text}
+                    </p>
+                  </div>
+                </label>
+                <button
+                  onClick={() => {
+                    setAttachedQuote(null);
+                    setIncludeSelectionContext(false);
+                    onClearLatestSelectionQuote?.();
+                  }}
+                  title="清除此划词上下文"
+                  className="shrink-0 rounded p-0.5 hover:bg-slate-200/70"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            <div className="flex items-end gap-2">
+              <textarea
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSendChat();
+                  }
+                }}
+                placeholder={
+                  includeSelectionContext && attachedQuote
+                    ? '针对上面勾选的划词段落提问...'
+                    : '输入问题，或要求 AI 整理写入 AI 笔记...'
+                }
+                rows={2}
+                className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs focus:border-blue-500 focus:bg-white focus:outline-none"
+              />
+              {streamingChat ? (
+                <button
+                  onClick={() => chatAbortRef.current?.abort()}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-700"
+                  title="停止生成"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => void handleSendChat()}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white hover:bg-blue-700"
+                  title="发送"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* === TAB 1.5: DOCKED TRANSLATION (WORD TRANSLATE + SCREENSHOT VL OCR) === */}
+      {activeTab === 'translate' && (
+        <div className="flex flex-1 flex-col overflow-y-auto thin-scroll p-3 space-y-3 text-xs">
+          {/* Status Tip + 1-tap Screenshot Translate Trigger */}
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2">
+            <span className="text-[11px] text-sky-900">
+              停靠翻译模式：在 PDF 划词将直接在此翻译，<strong>不再弹窗遮挡</strong>。
+            </span>
+            <button
+              onClick={onRequestScreenshotTranslate}
+              className="flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              <span>截图翻译</span>
+            </button>
+          </div>
+
+          {transToast && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] text-emerald-700">
+              ✓ {transToast}
+            </div>
+          )}
+
+          {/* Section 1: Word / Paragraph Translation */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                <Languages className="h-3.5 w-3.5 text-sky-600" />
+                <span>划词 / 文本翻译</span>
+                {transSourcePage !== null && (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-normal text-slate-500">
+                    p.{transSourcePage + 1}
+                  </span>
+                )}
+              </div>
+              {transSourceText && (
+                <button
+                  onClick={() => {
+                    setTransSourceText('');
+                    setTransResult('');
+                    setTransError(null);
+                    setTransSourcePage(null);
+                    setTransSourceRects([]);
+                  }}
+                  className="text-[11px] text-slate-400 hover:text-slate-700"
+                >
+                  清空
+                </button>
+              )}
+            </div>
+
+            <textarea
+              value={transSourceText}
+              onChange={(e) => setTransSourceText(e.target.value)}
+              rows={3}
+              placeholder="在左侧 PDF 划选文本（静置 1 秒自动同步至此），或直接粘贴英文段落..."
+              className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50 p-2 text-xs leading-relaxed text-slate-800 focus:border-sky-500 focus:bg-white focus:outline-none"
+            />
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                onClick={() => void runDockedWordTranslate(transSourceText, false)}
+                disabled={!transSourceText.trim() || transLoading}
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                <Languages className="h-3 w-3" />
+                <span>插件翻译</span>
+              </button>
+              <button
+                onClick={() => void runDockedWordTranslate(transSourceText, true)}
+                disabled={!transSourceText.trim() || transLoading}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>AI 精译</span>
+              </button>
+
+              {transSourcePage !== null && transSourceRects.length > 0 && onCreateTextMarkFromTranslate && (
+                <>
+                  <button
+                    onClick={() => {
+                      onCreateTextMarkFromTranslate(
+                        'highlight',
+                        transSourcePage,
+                        transSourceText,
+                        transSourceRects,
+                        settings.reader.highlightColor || ZOTERO_COLORS[0].hex,
+                      );
+                      showTransToast('已添加高亮批注');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-800 hover:bg-amber-100"
+                    title="高亮当前划选原文"
+                  >
+                    <Highlighter className="h-3 w-3" />
+                    <span>高亮</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      onCreateTextMarkFromTranslate(
+                        'underline',
+                        transSourcePage,
+                        transSourceText,
+                        transSourceRects,
+                        '#2ea8e5',
+                      );
+                      showTransToast('已添加下划线批注');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] text-sky-700 hover:bg-sky-100"
+                    title="下划线标记当前划选原文"
+                  >
+                    <Underline className="h-3 w-3" />
+                  </button>
+                </>
+              )}
+            </div>
+
+            {(transLoading || transResult || transError) && (
+              <div className="rounded-xl border border-slate-200/80 bg-slate-50 p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] text-slate-400">
+                  <span>引擎：{transEngineLabel || settings.translator.engine}</span>
+                  {transLoading && <Loader2 className="h-3 w-3 animate-spin text-sky-600" />}
+                </div>
+                {transError && <p className="text-rose-600">{transError}</p>}
+                {transResult && (
+                  <div className="select-text whitespace-pre-wrap leading-relaxed text-slate-800">
+                    {transResult}
+                  </div>
+                )}
+                {transResult && !transLoading && (
+                  <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 pt-1.5 text-[11px]">
+                    <button
+                      onClick={() => {
+                        navigator.clipboard?.writeText(transResult);
+                        showTransToast('已复制译文');
+                      }}
+                      className="inline-flex items-center gap-0.5 text-slate-600 hover:text-slate-900"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>复制</span>
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const target = await onAppendToActiveNote(
+                          `\n> ${transSourceText}\n\n**译文**：${transResult}\n`,
+                        );
+                        showTransToast(`已存入笔记《${target}》`);
+                      }}
+                      className="inline-flex items-center gap-0.5 font-medium text-blue-600 hover:underline"
+                    >
+                      <NotebookPen className="h-3 w-3" />
+                      <span>存入笔记</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setAttachedQuote({
+                          text: transSourceText,
+                          pageIndex: transSourcePage ?? 0,
+                        });
+                        setIncludeSelectionContext(true);
+                        setChatInput('请结合这篇论文上下文深入解释上面这段内容：');
+                        onTabChange('ai');
+                      }}
+                      className="inline-flex items-center gap-0.5 font-medium text-violet-600 hover:underline"
+                    >
+                      <MessageSquarePlus className="h-3 w-3" />
+                      <span>追问 AI</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Section 2: Screenshot OCR Translation (Strictly VL-only for Vision OCR) */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                <Eye className="h-3.5 w-3.5 text-indigo-600" />
+                <span>截图翻译 / VL OCR</span>
+              </div>
+              <span className="text-[10px] text-slate-400">
+                可用 VL 模型：{verifiedVlModels.length} 个
+              </span>
+            </div>
+
+            {!dockedShotState ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-center space-y-2">
+                <p className="text-[11px] text-slate-500">
+                  点击上方「截图翻译」或 PDF 工具栏「截图翻译」，框选公式、图表、表格或扫描件即可在此识别翻译。
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    onClick={onRequestScreenshotTranslate}
+                    className="inline-flex items-center gap-1 rounded-xl bg-sky-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-sky-700"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    <span>立即框选截图</span>
+                  </button>
+                  {verifiedVlModels.length === 0 && (
+                    <button
+                      onClick={() => onOpenSettings('ai')}
+                      className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>配置 VL 视觉模型</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="rounded-xl border border-slate-200 bg-slate-100 p-1.5">
+                  <img
+                    src={dockedShotState.imageUrl}
+                    alt="PDF 截图"
+                    className="mx-auto max-h-36 rounded bg-white object-contain shadow-sm"
+                  />
+                </div>
+
+                {/* Mode Switcher */}
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-0.5 text-[11px]">
+                    <button
+                      onClick={() => void runDockedScreenshotTranslate(dockedShotState, 'plugin')}
+                      className={`rounded-lg px-2 py-1 font-medium transition ${
+                        dockedShotState.mode === 'plugin'
+                          ? 'bg-white text-sky-700 shadow-sm'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      插件(框内文本)
+                    </button>
+                    <button
+                      onClick={() => void runDockedScreenshotTranslate(dockedShotState, 'vision')}
+                      className={`flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                        dockedShotState.mode === 'vision'
+                          ? 'bg-white text-emerald-700 shadow-sm'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      <Eye className="h-3 w-3" />
+                      <span>VL 视觉 OCR</span>
+                    </button>
+                  </div>
+
+                  {dockedShotState.mode === 'vision' && verifiedVlModels.length > 0 && (
+                    <select
+                      value={dockedShotState.vlKey}
+                      onChange={(e) => {
+                        void runDockedScreenshotTranslate(
+                          { ...dockedShotState, vlKey: e.target.value },
+                          'vision',
+                        );
+                      }}
+                      className="max-w-[165px] truncate rounded-lg border border-emerald-200 bg-emerald-50/60 px-2 py-1 text-[11px] font-medium text-emerald-900 focus:outline-none"
+                      title="仅展示已验证具备 VL 能力的模型"
+                    >
+                      {verifiedVlModels.map((entry) => {
+                        const k = `${entry.provider.id}::${entry.model}`;
+                        return (
+                          <option key={k} value={k}>
+                            [VL] {entry.model} ({entry.provider.name})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
+                </div>
+
+                {/* Strict VL-only prompt when no VL model verified */}
+                {dockedShotState.mode === 'vision' && verifiedVlModels.length === 0 && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900 space-y-1.5">
+                    <p>
+                      OCR 识图仅允许使用已验证 <strong>VL</strong> 能力的模型。当前尚未保存任何 VL 模型。
+                    </p>
+                    <button
+                      onClick={() => onOpenSettings('ai')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-700"
+                    >
+                      <Eye className="h-3 w-3" />
+                      <span>前往「设置 → AI 模型」测试并保存 VL 模型</span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-1.5 min-h-[76px]">
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>{dockedShotState.engineLabel}</span>
+                    {dockedShotState.loading && (
+                      <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
+                    )}
+                  </div>
+                  {dockedShotState.error && (
+                    <p className="whitespace-pre-wrap text-rose-600">{dockedShotState.error}</p>
+                  )}
+                  {dockedShotState.result && (
+                    <div className="select-text whitespace-pre-wrap leading-relaxed text-slate-800">
+                      {dockedShotState.result}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 text-[11px]">
+                  {dockedShotState.result && (
+                    <button
+                      onClick={() => {
+                        navigator.clipboard?.writeText(dockedShotState.result);
+                        showTransToast('已复制截图译文');
+                      }}
+                      className="inline-flex items-center gap-0.5 text-slate-600 hover:text-slate-900"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>复制</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={async () => {
+                      const md = `\n![PDF 第 ${dockedShotState.pageNumber} 页截图](${dockedShotState.imageUrl})\n${
+                        dockedShotState.result ? `\n**截图译文**：\n${dockedShotState.result}\n` : ''
+                      }`;
+                      const target = await onAppendToActiveNote(md);
+                      showTransToast(`已存入笔记《${target}》`);
+                    }}
+                    className="inline-flex items-center gap-0.5 font-medium text-blue-600 hover:underline"
+                  >
+                    <NotebookPen className="h-3 w-3" />
+                    <span>截图+译文入笔记</span>
+                  </button>
+                  {(dockedShotState.extractedText || dockedShotState.result) && (
+                    <button
+                      onClick={() => {
+                        setAttachedQuote({
+                          text: dockedShotState.extractedText || dockedShotState.result,
+                          pageIndex: dockedShotState.pageNumber - 1,
+                        });
+                        setIncludeSelectionContext(true);
+                        setChatInput('请结合论文上下文详细解读上面这段截图内容：');
+                        onTabChange('ai');
+                      }}
+                      className="inline-flex items-center gap-0.5 font-medium text-violet-600 hover:underline"
+                    >
+                      <MessageSquarePlus className="h-3 w-3" />
+                      <span>追问 AI</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* === TAB 2: FIGURES / TABLES / EXCERPTS / CUSTOM CLIPS === */}
+      {activeTab === 'figures' && (
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  { id: 'all', label: `全部(${figures.length})` },
+                  { id: 'figure', label: 'Fig' },
+                  { id: 'table', label: 'Table' },
+                  { id: 'excerpt', label: '文段' },
+                  { id: 'custom', label: '自选' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  onClick={() => setFigureFilter(f.id)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                    figureFilter === f.id
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={onRequestManualFigureCapture}
+              className="flex items-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-violet-700"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
+              <span>手动框选</span>
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto thin-scroll p-3 space-y-3">
+            {loadingFigures && figures.length === 0 ? (
+              <div className="flex items-center justify-center py-10 gap-2 text-xs text-slate-500">
+                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                <span>正在扫描全文 Figure 与 Table...</span>
+              </div>
+            ) : filteredFigures.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center">
+                <p className="text-xs text-slate-500">当前分类下暂无内容</p>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  点下方按钮可直接在左侧 PDF 框选插图、表格、公式或关键文段计入列表（分类可选）。
+                </p>
+                <button
+                  onClick={onRequestManualFigureCapture}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-violet-700"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  <span>在 PDF 上手动框选</span>
+                </button>
+              </div>
+            ) : (
+              filteredFigures.map((fig) => {
+                const itemKinds = fig.kinds && fig.kinds.length > 0 ? fig.kinds : [fig.kind];
+                return (
+                  <div
+                    key={fig.id}
+                    className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-100 bg-slate-50/70 px-3 py-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1 min-w-0">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-semibold shrink-0 ${
+                            figureBadgeInfo(itemKinds[0]).cls
+                          }`}
+                        >
+                          {fig.label}
+                        </span>
+                        {itemKinds.map((k) => {
+                          const info = figureBadgeInfo(k);
+                          return (
+                            <span
+                              key={k}
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${info.cls}`}
+                            >
+                              {info.label}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {fig.previewDataUrl && (
+                          <button
+                            onClick={async () => {
+                              await onAppendToActiveNote(
+                                `\n#### ${fig.label} (p.${fig.pageNumber})\n![${fig.label}](${fig.previewDataUrl})\n${fig.caption}\n`,
+                              );
+                              onTabChange('notes');
+                            }}
+                            title="将此图表截图插入当前活跃笔记"
+                            className="inline-flex items-center gap-0.5 text-amber-700 hover:underline font-medium"
+                          >
+                            <Camera className="h-3 w-3" />
+                            <span>入笔记</span>
+                          </button>
+                        )}
+                        {fig.previewDataUrl && (
+                          <button
+                            onClick={() => setZoomedFigure(fig)}
+                            className="inline-flex items-center gap-0.5 text-slate-500 hover:text-blue-600"
+                          >
+                            <ZoomIn className="h-3 w-3" />
+                            <span>大图</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => onJumpToPage(fig.pageNumber)}
+                          className="font-medium text-blue-600 hover:underline"
+                        >
+                          p.{fig.pageNumber}
+                        </button>
+                        {fig.isManual && (
+                          <button
+                            onClick={async () => {
+                              await deleteCustomFigure(fig.id);
+                              setManualFigures((prev) => prev.filter((x) => x.id !== fig.id));
+                            }}
+                            title="移除该自选条目"
+                            className="text-slate-400 hover:text-rose-600"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {fig.previewDataUrl && (
+                      <div
+                        onClick={() => setZoomedFigure(fig)}
+                        className="cursor-zoom-in bg-slate-100 p-1.5"
+                      >
+                        <img
+                          src={fig.previewDataUrl}
+                          alt={fig.label}
+                          className="w-full max-h-48 object-contain rounded bg-white"
+                        />
+                      </div>
+                    )}
+
+                    <p
+                      onClick={() => onJumpToPage(fig.pageNumber)}
+                      className="cursor-pointer p-2.5 text-[11px] leading-relaxed text-slate-700 hover:text-blue-700"
+                    >
+                      {fig.caption}
+                    </p>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* === TAB 3: ZOTERO NOTES (Live Rendered Edit + Clean Sync UX) === */}
+      {activeTab === 'notes' && (
+        <div
+          className="flex flex-1 flex-col overflow-hidden"
+          onClick={() => {
+            if (newNoteMenuOpen) setNewNoteMenuOpen(false);
+            if (moreNoteMenuOpen) setMoreNoteMenuOpen(false);
+          }}
+        >
+          {/* Clean Top Bar: Note Selector + New Menu + Edit Mode Toggle */}
+          <div className="flex items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50/80 px-2.5 py-2">
+            <select
+              value={activeNoteId || ''}
+              onChange={(e) => onSelectActiveNote(e.target.value)}
+              className="flex-1 min-w-0 truncate rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+            >
+              {notes.length === 0 ? (
+                <option value="">暂无笔记（点击新建）</option>
+              ) : (
+                notes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    [{n.authorType === 'ai' ? 'AI' : '我'}] {n.title}{' '}
+                    {n.syncStatus === 'synced' ? '✓' : '●'}
+                  </option>
+                ))
+              )}
+            </select>
+
+            {/* + 新建 Dropdown */}
+            <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
+              <button
+                onClick={() => setNewNoteMenuOpen((v) => !v)}
+                className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>新建</span>
+              </button>
+              {newNoteMenuOpen && (
+                <div className="absolute right-0 top-9 z-40 w-44 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl text-xs">
+                  <button
+                    onClick={() => void handleCreateNote('user')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
+                  >
+                    <Lock className="h-3.5 w-3.5 text-slate-500" />
+                    <div>
+                      <div className="font-medium">我的笔记</div>
+                      <div className="text-[10px] text-slate-400">受保护，AI 不可改动</div>
+                    </div>
+                  </button>
+                  <button
+                    onClick={() => void handleCreateNote('ai')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-violet-700 hover:bg-violet-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-violet-600" />
+                    <div>
+                      <div className="font-medium">AI 自建笔记</div>
+                      <div className="text-[10px] text-slate-400">可由 AI 按指令更新</div>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {activeNote && (
+              <button
+                onClick={() => setNoteEditing((v) => !v)}
+                className={`flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
+                  noteEditing
+                    ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
+                    : 'bg-blue-600 text-white shadow-sm hover:bg-blue-700'
+                }`}
+              >
+                {noteEditing ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" />
+                    <span>完成</span>
+                  </>
+                ) : (
+                  <>
+                    <Edit3 className="h-3.5 w-3.5" />
+                    <span>编辑</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+
+          {activeNote ? (
+            <>
+              {/* Subtle Note Ownership + Sync State Strip */}
+              <div className="flex items-center justify-between border-b border-slate-100 px-3 py-1 text-[11px]">
+                {activeNote.authorType === 'ai' ? (
+                  <span className="inline-flex items-center gap-1 font-medium text-violet-700">
+                    <Sparkles className="h-3 w-3" />
+                    AI 自建笔记
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+                    <Lock className="h-3 w-3" />
+                    我的笔记（AI 不可修改）
+                  </span>
+                )}
+                <span
+                  className={
+                    activeNote.syncStatus === 'synced' ? 'text-emerald-600' : 'text-amber-600'
+                  }
+                >
+                  {activeNote.syncStatus === 'synced' ? '已同步 Zotero' : '本地有修改'}
+                </span>
+              </div>
+
+              {/* Live Block-Rendered Editor (Read mode by default; Live Rendered Editing when enabled!) */}
+              <LiveMarkdownEditor
+                markdown={activeNote.markdown}
+                editing={noteEditing}
+                onChange={(md) => void handleUpdateNoteMarkdown(md)}
+                onRequestPdfScreenshot={onRequestNoteScreenshot}
+              />
+
+              {noteStatusMsg && (
+                <div className="mx-3 mb-2 rounded-xl bg-slate-100 px-3 py-1.5 text-[11px] text-slate-700">
+                  {noteStatusMsg}
+                </div>
+              )}
+
+              {/* User-Friendly Bottom Bar: 1 Clear Primary Sync Button + More Menu */}
+              <div className="flex items-center gap-2 border-t border-slate-200 bg-slate-50 p-2.5">
+                <button
+                  onClick={() => void handleSyncNoteToZotero()}
+                  disabled={syncingNote}
+                  title="保存为 Zotero 条目下的原生笔记，电脑端 Zotero 可直接查看与编辑"
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {syncingNote ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="h-3.5 w-3.5" />
+                  )}
+                  <span>保存到 Zotero</span>
+                </button>
+
+                <button
+                  onClick={onRequestNoteScreenshot}
+                  title="框选左侧 PDF 截图直接插入此笔记"
+                  className="flex items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2.5 py-2 text-xs font-medium text-violet-700 hover:bg-violet-100"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  <span>截PDF</span>
+                </button>
+
+                <div className="relative" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    onClick={() => setMoreNoteMenuOpen((v) => !v)}
+                    disabled={uploadingMd}
+                    title="更多笔记操作"
+                    className="flex items-center justify-center rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-100"
+                  >
+                    {uploadingMd ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <MoreHorizontal className="h-4 w-4" />
+                    )}
+                  </button>
+
+                  {moreNoteMenuOpen && (
+                    <div className="absolute bottom-11 right-0 z-40 w-60 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl text-xs">
+                      <button
+                        onClick={() => void handleUploadNoteAsMdAttachment()}
+                        className="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
+                      >
+                        <Paperclip className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" />
+                        <div>
+                          <div className="font-medium">另存为 .md 文件附件</div>
+                          <div className="text-[10px] text-slate-400">
+                            打包上传至 WebDAV，供 Obsidian 等软件打开
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        onClick={handleDownloadNoteMd}
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                        <span>下载 .md 到本机</span>
+                      </button>
+                      <div className="my-1 h-px bg-slate-100" />
+                      <button
+                        onClick={async () => {
+                          setMoreNoteMenuOpen(false);
+                          await onDeleteNote(activeNote);
+                          setNoteStatusMsg('已删除该本地笔记');
+                        }}
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>删除当前笔记</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              <FilePlus2 className="h-8 w-8 text-slate-300" />
+              <p className="text-xs text-slate-500">
+                当前论文暂无笔记。支持实时渲染编辑、插入 PDF 截图，以及一键保存到 Zotero。
+              </p>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => void handleCreateNote('user')}
+                  className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  新建我的笔记
+                </button>
+                <button
+                  onClick={() => void handleCreateNote('ai')}
+                  className="rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-violet-700"
+                >
+                  新建 AI 笔记
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* === TAB 4: ZOTERO ITEM INFO & PUBLICATION TAGS === */}
+      {activeTab === 'info' && (
+        <div className="flex-1 overflow-y-auto thin-scroll p-3.5 space-y-4 text-xs">
+          <div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
+                {ITEM_TYPE_LABELS[paper.itemType] || paper.itemType}
+              </span>
+              {journalInfo.badges.map((b) => (
+                <span
+                  key={b.label}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${journalBadgeStyle(b.kind)}`}
+                >
+                  {b.label}
+                </span>
+              ))}
+            </div>
+            <h3 className="mt-1.5 text-sm font-bold text-slate-900 leading-snug">{paper.title}</h3>
+            {paper.titleTranslation && (
+              <p className="mt-1 text-xs font-medium text-blue-700 leading-relaxed">
+                {paper.titleTranslation}
+              </p>
+            )}
+            <button
+              onClick={async () => {
+                setTranslatingTitle(true);
+                try {
+                  const { translation } = await translateWithPlugin(settings, paper.title, {
+                    mode: 'word',
+                  });
+                  if (translation.trim()) {
+                    await onUpdateTitleTranslation(paper, translation.trim());
+                  }
+                } finally {
+                  setTranslatingTitle(false);
+                }
+              }}
+              disabled={translatingTitle}
+              className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/60 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100"
+            >
+              {translatingTitle ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Languages className="h-3 w-3" />
+              )}
+              <span>{paper.titleTranslation ? '重新翻译标题' : '翻译标题并回写 Zotero'}</span>
+            </button>
+          </div>
+
+          {readingProgress && readingProgress.totalPages > 0 && (
+            <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/60 p-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-800">
+                <span>当前阅读进度</span>
+                <span className="font-mono">
+                  {readingProgress.percent}%（第 {readingProgress.currentPage} / {readingProgress.totalPages} 页）
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-emerald-200/70">
+                <div
+                  className="h-full rounded-full bg-emerald-600 transition-all"
+                  style={{ width: `${readingProgress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="mb-1.5 text-[11px] font-semibold text-slate-500">
+              条目附件 ({allAttachments.length})
+            </div>
+            <div className="space-y-1.5">
+              {allAttachments.map((att) => {
+                const isPdf =
+                  att.contentType === 'application/pdf' ||
+                  Boolean(att.filename?.toLowerCase().endsWith('.pdf')) ||
+                  Boolean(att.isLocalOnly);
+                const isMd =
+                  att.contentType === 'text/markdown' ||
+                  Boolean(att.filename?.toLowerCase().endsWith('.md')) ||
+                  Boolean(att.filename?.toLowerCase().endsWith('.markdown'));
+                const isActive = att.key === activeAttachmentKey;
+                return (
+                  <button
+                    key={att.key}
+                    onClick={() => {
+                      if (isPdf && !isActive) onSwitchAttachment(att);
+                      else if (isMd) onOpenMarkdownAttachment(att);
+                    }}
+                    disabled={!isPdf && !isMd}
+                    className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition ${
+                      isActive
+                        ? 'border-blue-500 bg-blue-50 text-blue-800'
+                        : isPdf || isMd
+                          ? 'border-slate-200 bg-white hover:border-blue-300 text-slate-700'
+                          : 'border-slate-100 bg-slate-50 text-slate-400 cursor-default'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      {isPdf ? (
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                      ) : isMd ? (
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                      ) : (
+                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      )}
+                      <span className="truncate font-medium">{att.filename || att.title}</span>
+                    </div>
+                    {isActive ? (
+                      <span className="shrink-0 rounded bg-blue-600 px-1.5 py-0.5 text-[10px] text-white">
+                        阅读中
+                      </span>
+                    ) : isMd ? (
+                      <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700">
+                        MD 渲染
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {Object.keys(journalInfo.rankDetails).length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <div className="mb-1.5 text-[11px] font-bold text-slate-700">
+                Publication Tags · {paper.publicationTitle}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                {Object.entries(journalInfo.rankDetails).map(([k, v]) => {
+                  const found = EASYSCHOLAR_FIELD_LABELS.find(
+                    (f) => f.key.toLowerCase() === k.toLowerCase(),
+                  );
+                  return (
+                    <div key={k} className="rounded-lg bg-white px-2 py-1 border border-slate-200/70">
+                      <div className="text-[10px] text-slate-400">{found?.label || k}</div>
+                      <div className="font-semibold text-slate-800 break-words">{v}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400 shrink-0">作者</span>
+              <span className="text-right text-slate-800">
+                {paper.creators
+                  .map((c) => c.name || [c.firstName, c.lastName].filter(Boolean).join(' '))
+                  .filter(Boolean)
+                  .join(', ') || '未知'}
+              </span>
+            </div>
+            {paper.publicationTitle && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400 shrink-0">出版物</span>
+                <span className="text-right font-medium text-slate-800">{paper.publicationTitle}</span>
+              </div>
+            )}
+            {(paper.volume || paper.issue || paper.pages) && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400 shrink-0">卷/期/页</span>
+                <span className="text-right font-mono text-slate-800">
+                  {[paper.volume, paper.issue ? `(${paper.issue})` : '', paper.pages]
+                    .filter(Boolean)
+                    .join(' ')}
+                </span>
+              </div>
+            )}
+            {paper.date && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400 shrink-0">日期</span>
+                <span className="text-right font-mono text-slate-800">{paper.date}</span>
+              </div>
+            )}
+            {paper.doi && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400 shrink-0">DOI</span>
+                <a
+                  href={`https://doi.org/${paper.doi}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-right text-blue-600 hover:underline truncate"
+                >
+                  <span className="truncate">{paper.doi}</span>
+                  <ExternalLink className="h-3 w-3 shrink-0" />
+                </a>
+              </div>
+            )}
+          </div>
+
+          {paper.tags.length > 0 && (
+            <div>
+              <div className="mb-1.5 text-[11px] font-semibold text-slate-500">标签</div>
+              <div className="flex flex-wrap gap-1.5">
+                {paper.tags.map((t) => {
+                  const clean = formatDisplayTag(t);
+                  if (!clean) return null;
+                  return (
+                    <span
+                      key={t}
+                      className="rounded-lg bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700"
+                    >
+                      {clean}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {paper.abstractNote && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-500">摘要</span>
+                <button
+                  onClick={async () => {
+                    setTranslatingAbstract(true);
+                    try {
+                      const { translation } = await translateWithPlugin(settings, paper.abstractNote, {
+                        paperTitle: paper.title,
+                        mode: 'paragraph',
+                      });
+                      setTranslatedAbstract(translation);
+                    } finally {
+                      setTranslatingAbstract(false);
+                    }
+                  }}
+                  disabled={translatingAbstract}
+                  className="inline-flex items-center gap-1 text-[11px] text-blue-600 hover:underline"
+                >
+                  {translatingAbstract ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Languages className="h-3 w-3" />
+                  )}
+                  <span>翻译摘要</span>
+                </button>
+              </div>
+              <p className="rounded-xl bg-slate-50 p-2.5 leading-relaxed text-slate-700">
+                {paper.abstractNote}
+              </p>
+              {translatedAbstract && (
+                <p className="mt-2 rounded-xl bg-blue-50/70 p-2.5 leading-relaxed text-slate-800 border border-blue-100">
+                  {translatedAbstract}
+                </p>
+              )}
+            </div>
+          )}
+
+          {paper.extra && (
+            <div>
+              <div className="mb-1 text-[11px] font-semibold text-slate-500">Extra（插件元数据）</div>
+              <pre className="whitespace-pre-wrap rounded-xl bg-slate-100 p-2.5 font-mono text-[11px] text-slate-700">
+                {paper.extra}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Figure Zoom Lightbox */}
+      {zoomedFigure && zoomedFigure.previewDataUrl && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/80 p-4 backdrop-blur-sm"
+          onClick={() => setZoomedFigure(null)}
+        >
+          <div
+            className="flex max-h-[92vh] max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5">
+              <span className="text-xs font-bold text-slate-800">
+                {zoomedFigure.label}（第 {zoomedFigure.pageNumber} 页）
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    onJumpToPage(zoomedFigure.pageNumber);
+                    setZoomedFigure(null);
+                  }}
+                  className="rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  跳转至正文该页
+                </button>
+                <button
+                  onClick={() => setZoomedFigure(null)}
+                  className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="overflow-auto bg-slate-100 p-3">
+              <img
+                src={zoomedFigure.previewDataUrl}
+                alt={zoomedFigure.label}
+                className="mx-auto max-h-[72vh] object-contain bg-white rounded shadow"
+              />
+              <p className="mt-2 text-xs text-slate-700 leading-relaxed">{zoomedFigure.caption}</p>
+            </div>
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+};

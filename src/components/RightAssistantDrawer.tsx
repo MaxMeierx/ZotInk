@@ -1,3 +1,6 @@
+import { ReadingIndex, documentVersion } from '../services/readingIndex';
+import { DEEP_READ, runReadingAgent, verifyAnswer } from '../services/readingAgent';
+import type { ReadingScope, ReadingImage } from '../types';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { marked } from 'marked';
@@ -73,14 +76,12 @@ import {
   REASONING_EFFORT_OPTIONS,
   getVerifiedVisionModels,
   resolveAiEndpoint,
-  streamChatCompletion,
   translateScreenshotWithAiStream,
 } from '../services/ai';
 import { TRANSLATOR_ENGINES, translateWithPlugin } from '../services/translator';
 import type { SettingsTab } from './SettingsModal';
 import {
   extractDocumentFiguresAndTables,
-  extractFullPaperText,
   renderFigureSnapshot,
 } from '../services/pdfExtract';
 
@@ -126,7 +127,10 @@ interface RightAssistantDrawerProps {
     rects: number[][],
     color: string,
   ) => void;
-  onJumpToPage: (pageNumber: number, snippet?: string) => void;
+  onRequestAiCapture: () => void;
+  pendingImage: ReadingImage | null;
+  onClearImage: () => void;
+  onJumpToPage: (pageNumber: number, rects?: number[][]) => void;
   pdfDoc: PDFDocumentProxy | null;
   settings: AppSettings;
   activeTab: DrawerTab;
@@ -140,22 +144,17 @@ interface RightAssistantDrawerProps {
   onOpenSettings: (initialTab?: SettingsTab) => void;
 }
 
-const QUICK_PROMPTS = [
-  '总结这篇论文的核心贡献、方法与实验结论',
-  '将这篇论文的研究背景、核心方法与实验结论整理写入 AI 笔记',
-  '列出文中的关键公式或技术方法并通俗解释',
-  '分析这篇论文的局限性与可改进方向，并追加到 AI 笔记',
+const READING_SCOPES: [ReadingScope, string][] = [
+  ['auto', '按需'],
+  ['selection', '仅选区'],
+  ['page', '当前页'],
+  ['full', '全文'],
 ];
 
 interface AiNoteDirective {
   action: 'create' | 'append' | 'replace';
   title?: string;
   content: string;
-}
-
-interface ParsedCitation {
-  pageNumber: number;
-  snippet: string;
 }
 
 function parseAiNoteDirective(rawText: string): {
@@ -186,50 +185,33 @@ function parseAiNoteDirective(rawText: string): {
   return { cleanDisplay: rawText, directive: null };
 }
 
-/**
- * Extracts `[[p.N|snippet]]` or `[p.N]` / `[第N页]` source citations from AI answers
- * and formats inline prose cleanly while collecting clickable jump chips.
- */
-function extractSourceCitations(text: string): {
-  formattedMarkdown: string;
-  citations: ParsedCitation[];
-} {
-  const citations: ParsedCitation[] = [];
-  const seen = new Set<string>();
-
-  // 1. Rich structured citations: [[p.3|Attention is all you need]]
-  let formatted = text.replace(
-    /\[\[\s*(?:p\.?|page\s*|第)\s*(\d+)\s*页?\s*(?:\|\s*([^\]]+))?\]\]/gi,
-    (_full, pageStr: string, snip?: string) => {
-      const pageNumber = parseInt(pageStr, 10);
-      const snippet = (snip || '').trim();
-      if (pageNumber > 0) {
-        const dedupe = `${pageNumber}_${snippet.slice(0, 24).toLowerCase()}`;
-        if (!seen.has(dedupe)) {
-          seen.add(dedupe);
-          citations.push({ pageNumber, snippet });
-        }
-      }
-      return `\`[p.${pageStr}]\``;
-    },
-  );
-
-  // 2. Plain citations: [p.3] or [第3页]
-  const plainRegex = /\[\s*(?:p\.?|page\s*|第)\s*(\d+)\s*页?\s*\]/gi;
-  let m: RegExpExecArray | null;
-  while ((m = plainRegex.exec(formatted)) !== null) {
-    const pageNumber = parseInt(m[1], 10);
-    if (pageNumber > 0 && !citations.some((c) => c.pageNumber === pageNumber)) {
-      citations.push({ pageNumber, snippet: '' });
-    }
-  }
-
-  return { formattedMarkdown: formatted, citations };
-}
-
 function renderSafeMarkdown(md: string): string {
   const html = marked.parse(md || '', { async: false, gfm: true, breaks: true }) as string;
   return DOMPurify.sanitize(html);
+}
+
+function DeepReading({ content, onAsk }: { content: string; onAsk: (section: string) => void }) {
+  const parts = content.split(/^##\s+/m);
+  return (
+    <>
+      <div className="md-prose" dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(parts[0]) }} />
+      {parts.slice(1).map((part, i) => {
+        const [title, ...body] = part.split('\n');
+        return (
+          <details key={i} open={i === 0} className="mt-2 border-t border-slate-200 pt-2">
+            <summary className="cursor-pointer font-semibold">{title}</summary>
+            <div
+              className="md-prose"
+              dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(body.join('\n')) }}
+            />
+            <button className="py-1 text-blue-600" onClick={() => onAsk(title)}>
+              追问本节
+            </button>
+          </details>
+        );
+      })}
+    </>
+  );
 }
 
 function journalBadgeStyle(kind: JournalBadge['kind']): string {
@@ -280,7 +262,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   onRequestNoteScreenshot,
   onRequestScreenshotTranslate,
   onCreateTextMarkFromTranslate,
-  onJumpToPage,
+  onJumpToPage, onRequestAiCapture, pendingImage, onClearImage,
   pdfDoc,
   settings,
   activeTab,
@@ -298,7 +280,29 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   const [chatInput, setChatInput] = useState('');
   const [attachedQuote, setAttachedQuote] = useState<{ text: string; pageIndex: number } | null>(null);
   const [includeSelectionContext, setIncludeSelectionContext] = useState(false);
-  const [useFullText, setUseFullText] = useState(true);
+  const [scope, setScope] = useState<ReadingScope>('auto');
+  const [image, setImage] = useState<ReadingImage>();
+  const [quickExplain, setQuickExplain] = useState(false);
+  const [progress, setProgress] = useState('');
+  const [legacyChat, setLegacyChat] = useState<ChatMessage[]>([]);
+  const [historyReady, setHistoryReady] = useState(false);
+  const index = useMemo(
+    () => (pdfDoc ? new ReadingIndex(pdfDoc, activeAttachmentKey) : null),
+    [pdfDoc, activeAttachmentKey],
+  );
+  const historyKey = index ? [paper.key, activeAttachmentKey, documentVersion(index.doc)].join(':') : '';
+  const attachImage = (img: ReadingImage) => {
+    setImage(img);
+    setIncludeSelectionContext(false);
+    setScope('auto');
+    onTabChange('ai');
+  };
+  useEffect(() => {
+    if (pendingImage) {
+      attachImage(pendingImage);
+      onClearImage();
+    }
+  }, [pendingImage]);
   const [sourceTraceEnabled, setSourceTraceEnabled] = useState(true);
   const [allowAiNotes, setAllowAiNotes] = useState(true);
 
@@ -313,8 +317,6 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   );
   const [expandedReasoningIds, setExpandedReasoningIds] = useState<Set<string>>(() => new Set());
 
-  const [fullTextCache, setFullTextCache] = useState<string>('');
-  const [extractingFullText, setExtractingFullText] = useState(false);
   const [streamingChat, setStreamingChat] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
@@ -525,7 +527,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
 
   // Sync incoming PDF screenshot capture into the docked Translate tab
   useEffect(() => {
-    if (!dockedScreenshot) return;
+    if (!dockedScreenshot || activeTab !== 'translate') return;
     const vlList = getVerifiedVisionModels(settings.ai);
     const defaultVlKey = vlList[0] ? `${vlList[0].provider.id}::${vlList[0].model}` : '';
     const defaultMode: 'plugin' | 'vision' =
@@ -584,23 +586,50 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     });
   }, [figures, figureFilter]);
 
-  // Load persisted chat when paper changes
   useEffect(() => {
-    setFullTextCache('');
-    setTranslatedAbstract('');
-    setNoteEditing(false);
-    setAttachedQuote(null);
-    setIncludeSelectionContext(false);
-    getChatHistory(paper.key).then(setMessages);
-  }, [paper.key]);
+    if (!index) return;
+    let active = true;
+    const controller = new AbortController();
+    setHistoryReady(false);
+    setMessages([]);
+    void getChatHistory(paper.key)
+      .then((h) => {
+        if (active) setLegacyChat(h);
+      })
+      .catch(() => {});
+    getChatHistory(historyKey)
+      .then((history) => {
+        if (active) {
+          setMessages(history);
+          setHistoryReady(true);
+        }
+      })
+      .catch(() => {
+        if (active) setChatError('读取聊天记录失败，请重新打开文档。');
+      });
+    const timer = window.setTimeout(() => {
+      void index.all(controller.signal).catch(() => {});
+    }, 750);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+      chatAbortRef.current?.abort();
+    };
+  }, [index, historyKey]);
 
   // Handle explicit "问 AI" button click from PDF selection or screenshot translator
   useEffect(() => {
     if (!pendingQuote) return;
+    setImage(undefined);
     setAttachedQuote({ text: pendingQuote.text, pageIndex: pendingQuote.pageIndex });
     setIncludeSelectionContext(true);
     if (pendingQuote.promptPrefix) {
       setChatInput(pendingQuote.promptPrefix);
+      if (pendingQuote.promptPrefix==='解释这段话中的概念' && !streamingChat) {
+        setScope('auto');
+        setQuickExplain(true);
+      }
     }
     onTabChange('ai');
     onClearPendingQuote();
@@ -608,7 +637,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
 
   // Auto-surface latest PDF selected excerpt as an opt-in context checkbox in AI chat
   useEffect(() => {
-    if (!latestSelectionQuote) return;
+    if (!latestSelectionQuote || includeSelectionContext || image || pendingQuote) return;
     setAttachedQuote({
       text: latestSelectionQuote.text,
       pageIndex: latestSelectionQuote.pageIndex,
@@ -672,20 +701,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, pdfDoc, autoFigures.length]);
-
-  const ensureFullPaperText = async (): Promise<string> => {
-    if (fullTextCache) return fullTextCache;
-    if (!pdfDoc) return paper.abstractNote || '';
-    setExtractingFullText(true);
-    try {
-      const extracted = await extractFullPaperText(pdfDoc, 45000);
-      setFullTextCache(extracted);
-      return extracted;
-    } finally {
-      setExtractingFullText(false);
-    }
-  };
+  }, [activeTab, pdfDoc]);
 
   /**
    * STRICT SANDBOXED AI NOTE WRITER:
@@ -705,7 +721,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       if (directive.title) {
         target = aiOwnedNotes.find((n) => n.title === directive.title);
       }
-      target = target || aiOwnedNotes[0];
+      if (!directive.title) target = aiOwnedNotes[0];
     }
 
     let savedNote: PaperNote;
@@ -753,162 +769,126 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     return `${verb}《${savedNote.title}》`;
   };
 
-  const handleSendChat = async (overridePrompt?: string) => {
+  const handleSendChat = async (overridePrompt?: string, forceScope?: ReadingScope) => {
+    if (!index || !historyReady || chatAbortRef.current) return;
     const question = (overridePrompt ?? chatInput).trim();
-    const activeQuote = includeSelectionContext ? attachedQuote : null;
-    if (!question && !activeQuote) return;
-
-    const resolved = resolveAiEndpoint(settings.ai, {
-      providerId: selectedProviderId,
-      model: selectedModel,
-    });
-    if (!resolved || !resolved.model.trim()) {
-      setChatError('尚未配置 AI 供应商或模型，请先打开「设置 → AI 模型」添加。');
-      return;
-    }
-    const { provider, model } = resolved;
-
+    const activeQuote = !overridePrompt && includeSelectionContext ? attachedQuote : null;
+    const attachment = overridePrompt ? undefined : image;
+    if (!question && !activeQuote && !attachment) return;
     if (
-      !provider.apiKey.trim() &&
-      !provider.baseUrl.includes('127.0.0.1') &&
-      !provider.baseUrl.includes('localhost')
-    ) {
-      setChatError(`尚未配置「${provider.name}」的 API Key，请先打开设置 → AI 模型填写。`);
+      (forceScope || scope) === 'full' &&
+      question === DEEP_READ &&
+      messages.some((m) => m.deepRead) &&
+      !window.confirm('已有精读记录。重新生成会再次发送论文，继续吗？')
+    )
       return;
-    }
-
-    setChatError(null);
-    const userMsg: ChatMessage = {
-      id: `m_${Date.now()}_u`,
+    const id = Date.now();
+    const user: ChatMessage = {
+      id: 'u' + id,
+      createdAt: id,
       role: 'user',
-      content: question || '请结合论文上下文解释上面这段内容。',
+      image: attachment,
+      content: question || (attachment ? '请解读这张图片或公式' : '请解释选中内容'),
       quote: activeQuote?.text,
       pageIndex: activeQuote?.pageIndex,
-      createdAt: Date.now(),
     };
-
-    const assistantId = `m_${Date.now()}_a`;
-    const placeholderAssistant: ChatMessage = {
-      id: assistantId,
-      role: 'assistant',
-      content: '',
-      reasoning: '',
-      modelLabel: `${provider.name} · ${model}`,
-      createdAt: Date.now(),
-    };
-
-    const nextHistory = [...messages, userMsg, placeholderAssistant];
-    setMessages(nextHistory);
-    setChatInput('');
-    setIncludeSelectionContext(false);
-    setStreamingChat(true);
-
-    chatAbortRef.current?.abort();
     const ctrl = new AbortController();
     chatAbortRef.current = ctrl;
-
+    const draft: ChatMessage = { id: 'a' + id, role: 'assistant', content: '', createdAt: id };
+    const update = () => {
+      if (!ctrl.signal.aborted) setMessages([...messages, user, { ...draft }]);
+    };
+    update();
+    setChatError(null);
+    setProgress('正在选择阅读材料');
+    setStreamingChat(true);
+    const writeNote =
+      allowAiNotes &&
+      /(?:写|整理|存|记入|追加|更新|生成|创建|替换|记录).*笔记|笔记.*(?:补充|追加|更新|写入|替换)/.test(
+        question,
+      );
+    const noteNames = writeNote
+      ? notes
+          .filter((n) => n.authorType === 'ai')
+          .slice(0, 6)
+          .map((n) => n.title.slice(0, 50))
+      : [];
     try {
-      let paperContext = `论文标题：${paper.title}\n`;
-      if (paper.publicationTitle) paperContext += `期刊/会议：${paper.publicationTitle}\n`;
-      if (paper.date) paperContext += `日期：${paper.date}\n`;
-      if (useFullText && pdfDoc) {
-        const full = await ensureFullPaperText();
-        paperContext += `\n以下是论文提取全文（每页以 [第 N 页] 标注）：\n${full}`;
-      } else if (paper.abstractNote) {
-        paperContext += `\n摘要：${paper.abstractNote}`;
-      }
-
-      let extraRules = '';
-      if (sourceTraceEnabled) {
-        extraRules += `\n\n【原文追溯标注要求】\n你的每个核心论断如果来自论文正文，请在句末用精确格式标注页码及4~10个字的原文定位关键词，格式为：[[p.页码|原文短语]]（例如：[[p.3|multi-head attention allows]] 或 [[p.5|Table 2 shows]]）。不要编造页码，只标注真实在对应页码出现的内容。`;
-      }
-
-      if (allowAiNotes) {
-        const aiNotesList = notes.filter((n) => n.authorType === 'ai').map((n) => n.title);
-        extraRules += `\n\n【AI 笔记写入权限说明】\n你只能操作“AI 自建笔记”（绝不能修改用户自己的笔记）。当用户要求写入/整理/更新笔记时，请在回答末尾附带代码块：\n\`\`\`zotink-note\n{"action":"append","title":"AI 精读笔记","content":"Markdown 正文"}\n\`\`\`\naction 可为 "append"、"create" 或 "replace"。当前 AI 笔记：${
-          aiNotesList.length > 0 ? aiNotesList.join('、') : '暂无（写入时自动新建）'
-        }。普通问答不要输出该代码块。`;
-      }
-
-      const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-        {
-          role: 'system',
-          content: `${settings.ai.systemPrompt}${extraRules}\n\n${paperContext}`,
+      const result = await runReadingAgent({
+        index,
+        settings: settings.ai,
+        model: selectedModel,
+        providerId: selectedProviderId,
+        title: paper.title,
+        scope: forceScope || scope,
+        page: readingProgress?.currentPage || 1,
+        user,
+        history: messages,
+        reasoningEffort,
+        trace: sourceTraceEnabled,
+        notesInstruction: writeNote
+          ? '回答末尾用 zotink-note 代码块输出 JSON，字段 action (create/append/replace)、title、content。可用 AI 笔记：' +
+            noteNames.join('、')
+          : '',
+        signal: ctrl.signal,
+        progress: setProgress,
+        confirm: (msg) => window.confirm(msg),
+        delta: (chunk) => {
+          draft.content += chunk;
+          update();
         },
-      ];
-
-      const recent = messages.slice(-8);
-      for (const m of recent) {
-        const content = m.quote
-          ? `[引用第 ${(m.pageIndex ?? 0) + 1} 页文段]：\n"${m.quote}"\n\n问题：${m.content}`
-          : m.content;
-        apiMessages.push({ role: m.role, content });
+        reasoning: (chunk) => {
+          draft.reasoning = (draft.reasoning || '') + chunk;
+          update();
+        },
+      });
+      ctrl.signal.throwIfAborted();
+      const parsed = writeNote
+        ? parseAiNoteDirective(result.result.content)
+        : { cleanDisplay: result.result.content, directive: null };
+      const checked = verifyAnswer(parsed.cleanDisplay, result.used, result.pages, result.image);
+      if (writeNote && parsed.directive) {
+        draft.aiNoteActionSummary = await executeSandboxedAiNoteDirective(parsed.directive);
       }
-
-      const currentUserContent = userMsg.quote
-        ? `[引用第 ${(userMsg.pageIndex ?? 0) + 1} 页文段]：\n"${userMsg.quote}"\n\n问题：${userMsg.content}`
-        : userMsg.content;
-      apiMessages.push({ role: 'user', content: currentUserContent });
-
-      let accContent = '';
-      let accReasoning = '';
-
-      await streamChatCompletion(
-        settings.ai,
-        apiMessages,
-        (delta) => {
-          accContent += delta;
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, content: accContent } : m)),
-          );
-        },
-        {
-          providerId: selectedProviderId,
-          model: selectedModel,
-          reasoningEffort,
-          onReasoningDelta: (rDelta) => {
-            accReasoning += rDelta;
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, reasoning: accReasoning } : m)),
-            );
-          },
-          signal: ctrl.signal,
-        },
+      ctrl.signal.throwIfAborted();
+      if (result.image) user.image = result.image;
+      Object.assign(draft, checked, {
+        modelLabel: result.modelLabel,
+        topic: result.topic,
+        materials: result.materials,
+        deepRead: result.deepRead,
+      });
+      update();
+      if (!overridePrompt) {
+        setChatInput('');
+        setImage(undefined);
+        setIncludeSelectionContext(false);
+      }
+      setScope('auto');
+      await saveChatHistory(historyKey, [...messages, user, draft]).catch(() =>
+        setChatError('回答已生成，但本地保存失败。'),
       );
-
-      let finalContent = accContent || '（模型未返回内容）';
-      let aiNoteActionSummary: string | undefined;
-
-      if (allowAiNotes) {
-        const { cleanDisplay, directive } = parseAiNoteDirective(finalContent);
-        if (directive) {
-          finalContent = cleanDisplay;
-          aiNoteActionSummary = await executeSandboxedAiNoteDirective(directive);
-        }
-      }
-
-      const finalList = nextHistory.map((m) =>
-        m.id === assistantId
-          ? {
-              ...m,
-              content: finalContent,
-              reasoning: accReasoning || undefined,
-              aiNoteActionSummary,
-            }
-          : m,
-      );
-      setMessages(finalList);
-      await saveChatHistory(paper.key, finalList);
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
-        const msg = err instanceof Error ? err.message : '对话请求失败';
-        setChatError(msg);
-        setMessages((prev) => prev.filter((m) => m.id !== assistantId || m.content.length > 0));
+      if (chatAbortRef.current === ctrl) {
+        setMessages(messages);
+        setChatError(
+          ctrl.signal.aborted ? '已停止生成' : err instanceof Error ? err.message : '问答失败',
+        );
       }
     } finally {
-      setStreamingChat(false);
+      if (chatAbortRef.current === ctrl) {
+        chatAbortRef.current = null;
+        setProgress('');
+        setStreamingChat(false);
+      }
     }
   };
+
+  useEffect(() => {
+    if (!quickExplain || !historyReady || !includeSelectionContext || !attachedQuote) return;
+    setQuickExplain(false);
+    void handleSendChat();
+  }, [quickExplain, historyReady, includeSelectionContext, attachedQuote]);
 
   // === Notes Actions ===
   const activeNote = useMemo(
@@ -1128,15 +1108,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
           {/* Compact AI Controls Row 2: Context, Source Trace, AI Notes, Clear */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/40 px-3 py-1.5 text-[11px] text-slate-600">
             <div className="flex flex-wrap items-center gap-2.5">
-              <label className="flex items-center gap-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={useFullText}
-                  onChange={(e) => setUseFullText(e.target.checked)}
-                  className="rounded border-slate-300 text-blue-600"
-                />
-                <span>全文</span>
-              </label>
+              <button disabled={streamingChat || !historyReady} onClick={()=>void handleSendChat(DEEP_READ,'full')}
+                className="rounded-lg bg-blue-600 px-2.5 py-1.5 font-medium text-white disabled:opacity-50">精读本文</button>
+              <button disabled={streamingChat} onClick={onRequestAiCapture}
+                className="rounded-lg border border-violet-200 bg-violet-50 px-2 py-1.5 font-medium text-violet-700">框选问 AI</button>
               <label
                 className="flex items-center gap-1 cursor-pointer"
                 title="开启后 AI 会在结论中标注页码与原文定位词，点击即可跳转并高亮原文"
@@ -1163,11 +1138,11 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
               </label>
             </div>
             <div className="flex items-center gap-2">
-              {messages.length > 0 && (
+              {messages.length > 0 && !streamingChat && (
                 <button
                   onClick={() => {
                     setMessages([]);
-                    void saveChatHistory(paper.key, []);
+                    void saveChatHistory(historyKey, []);
                   }}
                   className="text-slate-400 hover:text-rose-600"
                   title="清空对话"
@@ -1183,34 +1158,33 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
 
           {/* Message List */}
           <div className="flex-1 overflow-y-auto thin-scroll p-3 space-y-3">
+            {legacyChat.length>0 && <details className="mb-2 rounded-lg border p-2 text-xs text-slate-600">
+              <summary>旧版条目对话 · 仅供查看，不随提问发送</summary>
+              {legacyChat.map(m=><p key={m.id} className="my-2 whitespace-pre-wrap break-words">{m.role==='user'?'问':'答'} · {m.content}</p>)}
+            </details>}
             {messages.length === 0 && (
               <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-center">
                 <Sparkles className="mx-auto h-6 w-6 text-violet-500" />
                 <p className="mt-2 text-xs font-semibold text-slate-700">
-                  全文问答 · 原文页码追溯 · 选段精准提问
+                  划选术语、框选图表或直接提问
                 </p>
                 <p className="mt-1 text-[11px] text-slate-500">
-                  开启「原文追溯」后点击回答下方页码胶囊即可直接跳转并高亮 PDF 原句：
+                  名词解释默认只用必要的上下文。要分析整篇论文，请先点「全文」再提问。
                 </p>
-                <div className="mt-3 flex flex-col gap-1.5 text-left">
-                  {QUICK_PROMPTS.map((q) => (
-                    <button
-                      key={q}
-                      onClick={() => void handleSendChat(q)}
-                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 hover:border-blue-300 hover:bg-blue-50/50 transition"
-                    >
-                      {q}
-                    </button>
-                  ))}
+                <div className="mt-3">
+                  <button
+                    disabled={!historyReady}
+                    onClick={() => void handleSendChat('解释当前页', 'page')}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 hover:border-blue-300 hover:bg-blue-50"
+                  >
+                    解释当前页
+                  </button>
                 </div>
               </div>
             )}
 
             {messages.map((msg, msgIdx) => {
-              const parsed =
-                msg.role === 'assistant'
-                  ? extractSourceCitations(msg.content || '')
-                  : { formattedMarkdown: msg.content, citations: [] };
+              const citations = msg.sources || [];
               const reasoningExpanded = expandedReasoningIds.has(msg.id);
               const prevUserMsg =
                 msg.role === 'assistant' && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'
@@ -1229,6 +1203,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                         : 'border border-slate-200 bg-slate-50 text-slate-800'
                     }`}
                   >
+                    {msg.image && <details className="mb-1">
+                      <summary>已附图 · {msg.image.label}</summary>
+                      <img className="mt-1 max-w-full rounded" src={msg.image.url} alt={msg.image.label} />
+                    </details>}
                     {msg.quote && (
                       <div
                         className={`mb-2 rounded-lg border-l-2 px-2 py-1 text-[11px] ${
@@ -1269,43 +1247,34 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                       </div>
                     )}
 
-                    {msg.role === 'assistant' ? (
+                    {msg.role === 'assistant' && msg.deepRead ? <DeepReading content={msg.content}
+                      onAsk={section => {
+                        setChatInput('请进一步解释刚才精读中的「'+section+'」');
+                        setImage(undefined);
+                        setIncludeSelectionContext(false);
+                        setScope('auto');
+                      }} /> : msg.role === 'assistant' ? (
                       <div
                         className="md-prose"
                         dangerouslySetInnerHTML={{
-                          __html: renderSafeMarkdown(parsed.formattedMarkdown || '...'),
+                          __html: renderSafeMarkdown(msg.content || '...'),
                         }}
                       />
                     ) : (
                       <div className="whitespace-pre-wrap">{msg.content}</div>
                     )}
 
-                    {/* Clickable Source-Trace Citation Chips */}
-                    {msg.role === 'assistant' && parsed.citations.length > 0 && (
-                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-200/80 pt-2">
-                        <span className="text-[10px] font-semibold text-slate-400 self-center">
-                          原文追溯：
-                        </span>
-                        {parsed.citations.map((cit, idx) => (
-                          <button
-                            key={idx}
-                            onClick={() => onJumpToPage(cit.pageNumber, cit.snippet)}
-                            title={
-                              cit.snippet
-                                ? `跳转到第 ${cit.pageNumber} 页并高亮定位：“${cit.snippet}”`
-                                : `跳转到第 ${cit.pageNumber} 页`
-                            }
-                            className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100 transition max-w-[220px]"
-                          >
-                            <MapPin className="h-2.5 w-2.5 shrink-0 text-amber-600" />
-                            <span className="shrink-0 font-mono">p.{cit.pageNumber}</span>
-                            {cit.snippet && (
-                              <span className="truncate opacity-80">“{cit.snippet}”</span>
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                    {msg.materials && <div className="mt-2 border-t border-slate-200 pt-2 text-[11px] text-slate-500">{msg.materials}</div>}
+                    {citations.map((cit,i)=>
+                      <details key={i} className="mt-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+                        <summary className="cursor-pointer">〔{i+1}〕第 {cit.page} 页 · {cit.image?'图像依据':cit.rects?.length?'引文匹配':'引文匹配，按页查看'}
+                          {cit.caution && <span className="block font-medium text-rose-700">{cit.caution}</span>}
+                        </summary>
+                        <div className="my-1 select-text">{cit.quote}</div>
+                        {cit.image && prevUserMsg?.image && <img alt={cit.quote} src={prevUserMsg.image.url} className="max-w-full"/>}
+                        <button onClick={()=>onJumpToPage(cit.page,cit.rect?[cit.rect]:cit.rects)}
+                          className="flex items-center gap-1 py-1 text-blue-700"><MapPin className="h-3 w-3"/>定位原文</button>
+                      </details>)}
                   </div>
 
                   {msg.aiNoteActionSummary && (
@@ -1326,13 +1295,20 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                   {msg.role === 'assistant' && msg.content && !streamingChat && (
                     <div className="mt-1 flex flex-wrap items-center gap-3 px-1 text-[10px] text-slate-400">
                       {msg.modelLabel && <span>{msg.modelLabel}</span>}
+                      {prevUserMsg && <button className="text-blue-600" onClick={()=>{
+                        setChatInput(prevUserMsg.content);
+                        setImage(prevUserMsg.image);
+                        setAttachedQuote(prevUserMsg.quote ? {text:prevUserMsg.quote,pageIndex:prevUserMsg.pageIndex||0} : null);
+                        setIncludeSelectionContext(Boolean(prevUserMsg.quote));
+                        setScope('auto');
+                      }}>换范围重问</button>}
                       <button
                         onClick={async () => {
                           const qaBlock = prevUserMsg
                             ? `\n### AI 问答：${prevUserMsg.content.slice(0, 48)}\n${
                                 prevUserMsg.quote ? `> ${prevUserMsg.quote}\n\n` : ''
-                              }${parsed.formattedMarkdown}\n`
-                            : `\n### AI 解答摘录\n${parsed.formattedMarkdown}\n`;
+                              }${msg.content}\n`
+                            : `\n### AI 解答摘录\n${msg.content}\n`;
                           const targetTitle = await onAppendToActiveNote(qaBlock);
                           setChatToast(`已导入至活跃笔记《${targetTitle}》`);
                           window.setTimeout(() => setChatToast(null), 2600);
@@ -1355,10 +1331,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
               );
             })}
 
-            {extractingFullText && (
+            {progress && (
               <div className="flex items-center gap-2 text-xs text-blue-600">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>正在提取论文全文上下文...</span>
+                <span>{progress}</span>
               </div>
             )}
 
@@ -1378,7 +1354,33 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
 
           {/* Input Box */}
           <div className="border-t border-slate-200 bg-white p-2.5">
-            {attachedQuote && (
+            <div role="group" aria-label="阅读范围" className="mb-2 grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1">
+              {READING_SCOPES.map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={scope === value}
+                  disabled={streamingChat || (value === 'selection' && !image && !(attachedQuote && includeSelectionContext))}
+                  onClick={() => setScope(scope === value ? 'auto' : value)}
+                  className={'min-h-9 rounded-lg text-xs font-medium disabled:opacity-40 ' +
+                    (scope === value ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-white')}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {scope !== 'auto' && (
+              <div className="mb-2 text-[11px] text-slate-500" aria-live="polite">
+                {scope === 'full' ? '本次发送全文，可能消耗较多 Token' :
+                  scope === 'page' ? '本次只读第 ' + (readingProgress?.currentPage || 1) + ' 页' : '本次只读选中的材料'}
+              </div>
+            )}
+            {image && <div className="mb-2 flex items-center gap-2 rounded-lg border p-1 text-xs">
+              <img className="h-14 max-w-[40%] object-contain" alt={image.label} src={image.url}/>
+              <span className="flex-1">{image.label}</span>
+              <button disabled={streamingChat} onClick={()=>{setImage(undefined);setScope('auto');}} aria-label="移除图片"><X className="h-4 w-4"/></button>
+            </div>}
+            {attachedQuote && !image && (
               <div
                 className={`mb-2 flex items-start justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] transition ${
                   includeSelectionContext
@@ -1389,8 +1391,9 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 <label className="flex flex-1 min-w-0 items-start gap-2 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={streamingChat}
                     checked={includeSelectionContext}
-                    onChange={(e) => setIncludeSelectionContext(e.target.checked)}
+                    onChange={(e) => {setIncludeSelectionContext(e.target.checked);if (!e.target.checked && scope==='selection') setScope('auto');}}
                     className="mt-0.5 rounded border-violet-300 text-violet-600 focus:ring-violet-500"
                   />
                   <div className="min-w-0">
@@ -1410,6 +1413,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 </label>
                 <button
                   onClick={() => {
+                    if (scope==='selection') setScope('auto');
                     setAttachedQuote(null);
                     setIncludeSelectionContext(false);
                     onClearLatestSelectionQuote?.();
@@ -1423,10 +1427,11 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
             )}
             <div className="flex items-end gap-2">
               <textarea
+                disabled={streamingChat}
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSendChat();
                   }
@@ -1434,7 +1439,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 placeholder={
                   includeSelectionContext && attachedQuote
                     ? '针对上面勾选的划词段落提问...'
-                    : '输入问题，或要求 AI 整理写入 AI 笔记...'
+                    : image ? '想问这张图什么？' : '直接提问，例如「图 3 说明了什么？」'
                 }
                 rows={2}
                 className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs focus:border-blue-500 focus:bg-white focus:outline-none"
@@ -1451,6 +1456,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 <button
                   onClick={() => void handleSendChat()}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white hover:bg-blue-700"
+                  disabled={!historyReady}
                   title="发送"
                 >
                   <Send className="h-4 w-4" />
@@ -1789,17 +1795,9 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                     <NotebookPen className="h-3 w-3" />
                     <span>截图+译文入笔记</span>
                   </button>
-                  {(dockedShotState.extractedText || dockedShotState.result) && (
+                  {dockedShotState.imageUrl && (
                     <button
-                      onClick={() => {
-                        setAttachedQuote({
-                          text: dockedShotState.extractedText || dockedShotState.result,
-                          pageIndex: dockedShotState.pageNumber - 1,
-                        });
-                        setIncludeSelectionContext(true);
-                        setChatInput('请结合论文上下文详细解读上面这段截图内容：');
-                        onTabChange('ai');
-                      }}
+                      onClick={() => attachImage({page:dockedShotState.pageNumber, url:dockedShotState.imageUrl, label:'第 '+dockedShotState.pageNumber+' 页截图'})}
                       className="inline-flex items-center gap-0.5 font-medium text-violet-600 hover:underline"
                     >
                       <MessageSquarePlus className="h-3 w-3" />
@@ -1899,6 +1897,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                         })}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
+                        <button onClick={() => {
+                          if (fig.isManual && fig.previewDataUrl) attachImage({page:fig.pageNumber,label:fig.label,url:fig.previewDataUrl});
+                          else {setChatInput('请解读 '+fig.label);setImage(undefined);setIncludeSelectionContext(false);setScope('auto');onTabChange('ai');}
+                        }} className="font-medium text-violet-700">问 AI</button>
                         {fig.previewDataUrl && (
                           <button
                             onClick={async () => {

@@ -9,7 +9,7 @@ interface RawSpan {
   h: number;
 }
 
-interface TextLine {
+export interface TextLine {
   x: number;
   y: number;
   maxX: number;
@@ -108,6 +108,7 @@ function mergeLinesIntoParagraphs(lines: TextLine[]): string[] {
 export async function extractPageParagraphs(
   page: PDFPageProxy,
   pageIndex: number,
+  orderedLines?: TextLine[],
 ): Promise<BilingualParagraph[]> {
   const viewport = page.getViewport({ scale: 1 });
   const textContent = await page.getTextContent();
@@ -145,6 +146,11 @@ export async function extractPageParagraphs(
     rightOnly >= 10 &&
     crossing / Math.max(1, spans.length) < 0.18;
 
+  const paragraphs = (spans: RawSpan[]) => {
+    const lines = groupSpansIntoLines(spans);
+    orderedLines?.push(...lines);
+    return mergeLinesIntoParagraphs(lines);
+  };
   let orderedParagraphs: string[];
 
   if (isTwoColumn) {
@@ -163,12 +169,12 @@ export async function extractPageParagraphs(
       }
     }
 
-    const headerParas = mergeLinesIntoParagraphs(groupSpansIntoLines(topCrossing));
-    const leftParas = mergeLinesIntoParagraphs(groupSpansIntoLines(leftSpans));
-    const rightParas = mergeLinesIntoParagraphs(groupSpansIntoLines(rightSpans));
+    const headerParas = paragraphs(topCrossing);
+    const leftParas = paragraphs(leftSpans);
+    const rightParas = paragraphs(rightSpans);
     orderedParagraphs = [...headerParas, ...leftParas, ...rightParas];
   } else {
-    orderedParagraphs = mergeLinesIntoParagraphs(groupSpansIntoLines(spans));
+    orderedParagraphs = paragraphs(spans);
   }
 
   return orderedParagraphs.map((original, idx) => ({
@@ -176,34 +182,6 @@ export async function extractPageParagraphs(
     pageIndex,
     original,
   }));
-}
-
-/**
- * Extracts text across the entire PDF for full-paper AI Q&A context.
- */
-export async function extractFullPaperText(
-  pdfDoc: PDFDocumentProxy,
-  maxChars = 48000,
-): Promise<string> {
-  const parts: string[] = [];
-  let totalLen = 0;
-
-  for (let p = 1; p <= pdfDoc.numPages; p++) {
-    const page = await pdfDoc.getPage(p);
-    const paras = await extractPageParagraphs(page, p - 1);
-    const pageBlock = `[第 ${p} 页]\n${paras.map((x) => x.original).join('\n\n')}`;
-    if (totalLen + pageBlock.length > maxChars) {
-      const remaining = maxChars - totalLen;
-      if (remaining > 200) {
-        parts.push(pageBlock.slice(0, remaining) + '\n...(后续页面因长度限制已截断)');
-      }
-      break;
-    }
-    parts.push(pageBlock);
-    totalLen += pageBlock.length;
-  }
-
-  return parts.join('\n\n');
 }
 
 /**

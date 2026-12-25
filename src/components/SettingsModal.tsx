@@ -1111,6 +1111,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
+                <label className="block text-xs text-slate-600">
+                  看图时的备用视觉模型
+                  <select className="mt-1 w-full rounded-lg border bg-white p-2" value={draft.ai.preferredVision || ''}
+                    onChange={(e) => setDraft({...draft, ai: {...draft.ai, preferredVision: e.target.value}})}>
+                    <option value="">优先使用当前供应商的 VL 模型</option>
+                    {draft.ai.providers.flatMap(p => p.models.filter(m => p.visionModels?.includes(m)).map(m =>
+                      <option key={p.id + '::' + m} value={p.id + '::' + m}>{p.name} / {m}</option>
+                    ))}
+                  </select>
+                </label>
                 {/* Add Preset Provider */}
                 <div>
                   <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -1230,7 +1240,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <label className="text-[11px] font-medium text-slate-500">
-                          已保存模型 ({editingProvider.models.length})（★ 设为默认 · 绿色 VL 徽章可用于截图 OCR）
+                          已保存模型 ({editingProvider.models.length}) · 窗口填模型支持的 token 数，留空按 32768 估算
                         </label>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
@@ -1403,7 +1413,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             return (
                               <div
                                 key={m}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] ${
+                                className={`inline-flex flex-wrap max-w-full items-center gap-1 rounded-lg border px-2 py-1 text-[11px] ${
                                   isDef
                                     ? 'border-amber-300 bg-amber-50 text-amber-900 font-semibold'
                                     : 'border-slate-200 bg-slate-50 text-slate-700'
@@ -1431,6 +1441,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 </button>
                                 <span className="font-mono">{m}</span>
 
+                                <label className="inline-flex items-center gap-1" title="模型上下文窗口，单位为 token。留空按 32768 估算">
+                                  窗口
+                                  <input type="number" min="4096" step="1024" className="w-20 rounded border px-1"
+                                    placeholder="32768" value={editingProvider.contextWindows?.[m] ?? ''}
+                                    onChange={e => {
+                                      const n = e.target.valueAsNumber;
+                                      updateProvider(editingProvider.id, p => {
+                                        const windows = {...p.contextWindows};
+                                        if (Number.isFinite(n)) windows[m] = Math.floor(n);
+                                        else delete windows[m];
+                                        return {...p, contextWindows: windows};
+                                      });
+                                    }} />
+                                </label>
                                 {/* VL Capability Badge (toggleable) + Active Real Vision Test Button */}
                                 <button
                                   type="button"
@@ -1903,7 +1927,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         • 在 PDF 中划词后，AI 对话输入框上方会自动出现「带入划词上下文」复选框（即便关闭划词翻译弹窗也会生效），勾选后即可针对该段落深入追问。
                       </p>
                       <p>
-                        • 开启「原文追溯」后点击 AI 回答中的页码胶囊可直接跳转并闪光定位 PDF 原句；AI 仅允许写入「AI 自建笔记」，绝不会修改您的个人手写笔记。
+                        • 开启「原文追溯」后可展开回答下方的引文，再点「定位原文」。引文匹配只表示原文存在，结论仍需核对。自动写入仅限 AI 自建笔记。
                       </p>
                     </div>
 

@@ -207,23 +207,6 @@
   filter: invert(0.88) hue-rotate(180deg) contrast(0.94);
 }
 
-/* Citation source-trace locator flash animation */
-@keyframes zotinkLocatePulse {
-  0%, 100% {
-    background-color: rgba(251, 191, 36, 0.52);
-    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.85);
-  }
-  50% {
-    background-color: rgba(59, 130, 246, 0.35);
-    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.9);
-  }
-}
-
-.zotink-locate-hit {
-  border-radius: 3px;
-  animation: zotinkLocatePulse 1s ease-in-out 4;
-}
-
 /* === Global UI Surface Themes (light / warm / dark) === */
 [data-ui-theme='warm'] body,
 [data-ui-theme='warm'] .bg-slate-50 {

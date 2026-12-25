@@ -151,28 +151,19 @@ export async function fetchProviderModels(provider: AiProviderConfig): Promise<s
   return models;
 }
 
-// 1x1 PNG fallback in case offscreen canvas is unavailable
-const FALLBACK_TEST_PNG =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADklEQVR4nGP4z8BAQwAAAQAB/wH+6gAAAABJRU5ErkJggg==';
-
-function buildTinyVisionTestImage(): string {
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = 64;
-    canvas.height = 32;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, 64, 32);
-      ctx.fillStyle = '#111827';
-      ctx.font = 'bold 18px sans-serif';
-      ctx.fillText('OK', 16, 23);
-      return canvas.toDataURL('image/png');
-    }
-  } catch {
-    // ignore
-  }
-  return FALLBACK_TEST_PNG;
+function buildVisionChallenge() {
+  const code = String(1000 + Math.floor(Math.random() * 9000));
+  const canvas = document.createElement('canvas');
+  canvas.width = 144;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法创建测试图片');
+  ctx.fillStyle = 'white';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = 'black';
+  ctx.font = 'bold 36px monospace';
+  ctx.fillText(code, 22, 45);
+  return { code, url: canvas.toDataURL('image/png') };
 }
 
 /**
@@ -201,7 +192,7 @@ export async function testModelVisionCapability(
     headers.Authorization = `Bearer ${provider.apiKey.trim()}`;
   }
 
-  const testImg = buildTinyVisionTestImage();
+  const { code, url: testImg } = buildVisionChallenge();
   const res = await smartFetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers,
@@ -213,7 +204,7 @@ export async function testModelVisionCapability(
         {
           role: 'user',
           content: [
-            { type: 'text', text: 'Read the 2 letters in this image and reply with just those letters.' },
+            { type: 'text', text: 'Read the four digits in this image. Reply only with the digits.' },
             { type: 'image_url', image_url: { url: testImg } },
           ],
         },
@@ -251,8 +242,8 @@ export async function testModelVisionCapability(
     return { supported: false, message: json.error.message.slice(0, 120) };
   }
   const reply = (json.choices?.[0]?.message?.content || '').trim();
-  if (!reply) {
-    return { supported: false, message: '模型未返回有效识图回复' };
+  if (reply !== code) {
+    return { supported: false, message: '未正确识别测试图片中的数字' };
   }
   return {
     supported: true,
@@ -303,6 +294,7 @@ function parseSseBufferText(
 }
 
 export interface StreamCompletionOptions {
+  maxTokens?: number;
   providerId?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
@@ -356,14 +348,19 @@ export async function streamChatCompletion(
   const effort = options.reasoningEffort ?? ai.reasoningEffort ?? 'off';
 
   const sendRequest = async (includeEffort: boolean): Promise<Response> => {
+    options.signal?.throwIfAborted();
     const bodyObj: Record<string, unknown> = {
       model: model.trim(),
       messages,
       stream: true,
     };
+    if (options.maxTokens) {
+      const key = /^(?:o[134]|gpt-5)/i.test(model) ? 'max_completion_tokens' : 'max_tokens';
+      bodyObj[key] = options.maxTokens;
+    }
     if (includeEffort && effort !== 'off') {
       bodyObj.reasoning_effort = effort;
-    } else if (!model.toLowerCase().includes('reasoner') && !/^o[134]/i.test(model)) {
+    } else if (!model.toLowerCase().includes('reasoner') && !/^(?:o[134]|gpt-5)/i.test(model)) {
       bodyObj.temperature = 0.3;
     }
 

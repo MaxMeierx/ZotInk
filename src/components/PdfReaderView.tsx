@@ -1,3 +1,4 @@
+import type { ReadingImage } from '../types';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
@@ -81,7 +82,9 @@ interface PdfReaderViewProps {
   pdfAttachments: ZoteroItem[];
   pdfData: ArrayBuffer;
   initialPage?: number;
-  jumpToPageRequest?: { pageNumber: number; snippet?: string; nonce: number } | null;
+  jumpToPageRequest?: { pageNumber: number; rects?: number[][]; nonce: number } | null;
+  onAskImage: (image: ReadingImage) => void;
+  captureAiNonce: number;
   captureFigureRequestNonce?: number;
   captureNoteScreenshotNonce?: number;
   captureScreenshotTranslateNonce?: number;
@@ -172,6 +175,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   pdfData,
   initialPage,
   jumpToPageRequest,
+  onAskImage, captureAiNonce,
   captureFigureRequestNonce,
   captureNoteScreenshotNonce,
   captureScreenshotTranslateNonce,
@@ -413,7 +417,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
 
   const [toolMode, setToolMode] = useState<ToolMode>('select');
   const [capturePurpose, setCapturePurpose] = useState<
-    'none' | 'figure' | 'note_screenshot' | 'translate_screenshot'
+    'none' | 'ai' | 'figure' | 'note_screenshot' | 'translate_screenshot'
   >('none');
   // Screenshot Translation modal state
   const [screenshotTrans, setScreenshotTrans] = useState<{
@@ -560,6 +564,13 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       setAnnotations(list);
     });
   }, [attachmentKey]);
+
+  useEffect(() => {
+    if (!captureAiNonce) return;
+    setToolMode('area');
+    setCapturePurpose('ai');
+    showToast('拖动框选图表、公式或文字，作为提问附件');
+  }, [captureAiNonce, showToast]);
 
   // Activate manual figure box-capture mode when requested from the Figures tab
   useEffect(() => {
@@ -1015,6 +1026,13 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       yRatio = 0.3,
       extractedText?: string,
     ) => {
+      if (capturePurpose === 'ai') {
+        setCapturePurpose('none');
+        setToolMode('select');
+        if (croppedImageUrl) onAskImage({page:pageIndex+1, label:'第 '+(pageIndex+1)+' 页框选', url:croppedImageUrl, rect:pdfRect});
+        else showToast('没有截取到图片，请重新框选');
+        return;
+      }
       if (capturePurpose === 'translate_screenshot' && croppedImageUrl) {
         setCapturePurpose('none');
         setToolMode('select');
@@ -1071,6 +1089,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     [
       attachmentKey,
       capturePurpose,
+      onAskImage,
       onAppendToNote,
       openAnnotationEditor,
       openScreenshotTranslator,
@@ -1303,6 +1322,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     return set;
   }, [annotations]);
 
+  const jumpTimer = useRef<number | undefined>(undefined);
   const jumpToPage = useCallback(
     (target: number) => {
       const clamped = Math.max(1, Math.min(numPages, target));
@@ -1313,7 +1333,8 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         if (clamped < numPages) next.add(clamped + 1);
         return next;
       });
-      window.setTimeout(() => {
+      window.clearTimeout(jumpTimer.current);
+      jumpTimer.current = window.setTimeout(() => {
         const el = scrollContainerRef.current?.querySelector(`[data-page-number="${clamped}"]`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1323,9 +1344,16 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     [numPages],
   );
 
+  const [returnView, setReturnView] = useState<{top:number; left:number; zoom:number} | null>(null);
+  useEffect(() => {
+    setReturnView(null);
+    return () => window.clearTimeout(jumpTimer.current);
+  }, [attachmentKey]);
   // Respond to external jump requests (e.g. clicking a Figure/Table card)
   useEffect(() => {
     if (jumpToPageRequest && numPages > 0) {
+      const el = scrollContainerRef.current;
+      if (el) setReturnView({top:el.scrollTop, left:el.scrollLeft, zoom:scaleRef.current});
       jumpToPage(jumpToPageRequest.pageNumber);
     }
   }, [jumpToPageRequest, numPages, jumpToPage]);
@@ -1543,6 +1571,13 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
             </button>
           </div>
 
+          {returnView && <button className="shrink-0 rounded-lg bg-blue-50 px-2 py-1 text-xs text-blue-700"
+            onClick={() => {
+              window.clearTimeout(jumpTimer.current);
+              setScale(returnView.zoom);
+              requestAnimationFrame(()=>scrollContainerRef.current?.scrollTo({top:returnView.top,left:returnView.left,behavior:'instant'}));
+              setReturnView(null);
+            }}>回到刚才</button>}
           <button
             onClick={handleSyncAnnotations}
             disabled={syncingAnns}
@@ -2572,7 +2607,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                     defaultBaseDims={defaultBaseDims}
                     theme={currentTheme}
                     isVisible={visiblePages.has(pageNum)}
-                    locateRequest={jumpToPageRequest}
+                    locateRequest={returnView ? jumpToPageRequest : null}
                     toolMode={toolMode}
                     penOnlyInk={settings.reader.penOnlyInk}
                     pressureSensitivity={settings.reader.pressureSensitivity}
@@ -2771,6 +2806,13 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
               <Sparkles className="h-3.5 w-3.5" />
               <span>AI 精译</span>
             </button>
+            <button
+              onClick={() => {
+                onAskAiWithQuote(selection.text, selection.pageIndex,'解释这段话中的概念');
+                clearSelectionPopup();
+              }}
+              className="rounded-lg bg-violet-50 px-2.5 py-1.5 text-xs font-medium text-violet-700"
+            >解释</button>
             <button
               onClick={() => {
                 onAskAiWithQuote(selection.text, selection.pageIndex);
@@ -3227,15 +3269,10 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                   <NotebookPen className="h-3.5 w-3.5" />
                   <span>存入笔记</span>
                 </button>
-                {(screenshotTrans.extractedText || screenshotTrans.result) && (
+                {screenshotTrans.imageUrl && (
                   <button
                     onClick={() => {
-                      const q = screenshotTrans.extractedText || screenshotTrans.result;
-                      onAskAiWithQuote(
-                        q,
-                        screenshotTrans.pageNumber - 1,
-                        '请结合这篇论文上下文详细解释上面这段截图区域的内容：',
-                      );
+                      onAskImage({page:screenshotTrans.pageNumber,url:screenshotTrans.imageUrl,label:'第 '+screenshotTrans.pageNumber+' 页截图'});
                       setScreenshotTrans(null);
                     }}
                     className="flex items-center gap-1 rounded-xl bg-violet-600 px-2.5 py-1.5 font-medium text-white hover:bg-violet-700"

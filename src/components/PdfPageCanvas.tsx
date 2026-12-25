@@ -27,7 +27,7 @@ interface PdfPageCanvasProps {
   defaultBaseDims?: { width: number; height: number };
   theme: ReadingTheme;
   isVisible: boolean;
-  locateRequest?: { pageNumber: number; snippet?: string; nonce: number } | null;
+  locateRequest?: { pageNumber: number; rects?: number[][]; nonce: number } | null;
   toolMode: ToolMode;
   penOnlyInk: boolean;
   pressureSensitivity: boolean;
@@ -462,53 +462,17 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
   }, [toolMode, penOnlyInk]);
 
-  // Highlight matching TextLayer spans when AI citation source locator targets this page
+  // Use PDF coordinates from locally matched lines, never fuzzy words from model output.
+  const [sourceRects, setSourceRects] = useState<number[][]>([]);
+  const sourceRef = useRef<SVGRectElement>(null);
   useEffect(() => {
-    if (!locateRequest || locateRequest.pageNumber !== pageNumber) return;
-    const snippet = (locateRequest.snippet || '').trim();
-    if (!snippet) return;
-
-    const timer = window.setTimeout(() => {
-      const layer = textLayerRef.current;
-      if (!layer) return;
-
-      const normalizedWords = snippet
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-        .split(/\s+/)
-        .filter((w) => w.length >= 2);
-      if (normalizedWords.length === 0) return;
-
-      const spans = Array.from(layer.querySelectorAll('span'));
-      const matched: HTMLElement[] = [];
-
-      // Try matching key phrase tokens against spans
-      const probe = normalizedWords.slice(0, 5);
-      for (const sp of spans) {
-        const txt = (sp.textContent || '').toLowerCase();
-        if (!txt.trim()) continue;
-        if (probe.some((w) => txt.includes(w))) {
-          matched.push(sp);
-        }
-      }
-
-      const toHighlight = matched.slice(0, 12);
-      for (const sp of toHighlight) {
-        sp.classList.add('zotink-locate-hit');
-      }
-      if (toHighlight[0]) {
-        toHighlight[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-
-      window.setTimeout(() => {
-        for (const sp of toHighlight) {
-          sp.classList.remove('zotink-locate-hit');
-        }
-      }, 4200);
-    }, 320);
-
-    return () => window.clearTimeout(timer);
-  }, [locateRequest, pageNumber]);
+    const rects = locateRequest?.pageNumber === pageNumber ? locateRequest.rects : null;
+    if (!rects?.length) { setSourceRects([]); return; }
+    setSourceRects(rects);
+    const center = window.setTimeout(() => sourceRef.current?.scrollIntoView({block:'center',behavior:'smooth'}), 360);
+    const clear = window.setTimeout(() => setSourceRects([]), 4800);
+    return () => { window.clearTimeout(center); window.clearTimeout(clear); };
+  }, [locateRequest,pageNumber]);
 
   const clearTempCanvas = () => {
     const canvas = drawCanvasRef.current;
@@ -1400,6 +1364,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           height={dimensions.height}
           viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
         >
+          {sourceRects.map((rect,i) => {
+            const [x,y,x2,y2]=viewport.convertToViewportRectangle(rect);
+            return <rect key={i} ref={i===0?sourceRef:undefined} x={Math.min(x,x2)} y={Math.min(y,y2)}
+              width={Math.abs(x-x2)} height={Math.abs(y-y2)} fill="#facc15" fillOpacity={0.32} stroke="#eab308" />;
+          })}
           {activeAnnotations.map((ann) => {
             if (ann.type === 'ink' && ann.position.paths) {
               const strokeOpacity = ann.position.opacity ?? 0.94;

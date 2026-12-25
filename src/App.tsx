@@ -1,3 +1,4 @@
+import type { ReadingImage } from './types';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
@@ -105,9 +106,11 @@ export function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('ai');
   const [jumpToPageRequest, setJumpToPageRequest] = useState<{
     pageNumber: number;
-    snippet?: string;
+    rects?: number[][];
     nonce: number;
   } | null>(null);
+  const [captureAiNonce, setCaptureAiNonce] = useState(0);
+  const [pendingImage, setPendingImage] = useState<ReadingImage | null>(null);
   const [captureFigureNonce, setCaptureFigureNonce] = useState(0);
   const [captureNoteScreenshotNonce, setCaptureNoteScreenshotNonce] = useState(0);
   const [captureScreenshotTranslateNonce, setCaptureScreenshotTranslateNonce] = useState(0);
@@ -145,6 +148,16 @@ export function App() {
     text: string;
     pageIndex: number;
   } | null>(null);
+
+  useEffect(() => {
+    setPendingImage(null);
+    setPendingQuote(null);
+    setLatestSelectionQuote(null);
+    setJumpToPageRequest(null);
+    setDockedSelection(null);
+    setDockedScreenshot(null);
+    setCaptureAiNonce(0);
+  }, [session?.attachmentKey]);
 
   const progressSyncTimerRef = useRef<number | null>(null);
   const autoSyncInitRef = useRef(false);
@@ -661,6 +674,12 @@ export function App() {
               pdfData={session.pdfData}
               initialPage={session.initialPage}
               jumpToPageRequest={jumpToPageRequest}
+              captureAiNonce={captureAiNonce}
+              onAskImage={image => {
+                setPendingImage(image);
+                setDrawerTab('ai');
+                setRightPanelOpen(true);
+              }}
               captureFigureRequestNonce={captureFigureNonce}
               captureNoteScreenshotNonce={captureNoteScreenshotNonce}
               captureScreenshotTranslateNonce={captureScreenshotTranslateNonce}
@@ -801,6 +820,13 @@ export function App() {
               </div>
 
               <RightAssistantDrawer
+                key={session.attachmentKey}
+                pendingImage={pendingImage}
+                onClearImage={() => setPendingImage(null)}
+                onRequestAiCapture={() => {
+                  setCaptureAiNonce(n=>n+1);
+                  if (window.innerWidth < 768) setRightPanelOpen(false);
+                }}
                 paper={activePaper}
                 allAttachments={activePaperAttachments}
                 activeAttachmentKey={session.attachmentKey}
@@ -838,8 +864,8 @@ export function App() {
                     nonce: Date.now(),
                   });
                 }}
-                onJumpToPage={(pageNumber, snippet) => {
-                  setJumpToPageRequest({ pageNumber, snippet, nonce: Date.now() });
+                onJumpToPage={(pageNumber, rects) => {
+                  setJumpToPageRequest({ pageNumber, rects, nonce: Date.now() });
                   if (window.innerWidth < 768) setRightPanelOpen(false);
                 }}
                 pdfDoc={pdfDoc}

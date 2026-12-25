@@ -45,6 +45,7 @@ export interface AiProviderConfig {
   models: string[];
   /** Models verified or marked as VL (vision/multimodal) capable — required for screenshot OCR */
   visionModels?: string[];
+  contextWindows?: Record<string, number>;
 }
 
 export interface AiSettings {
@@ -58,6 +59,7 @@ export interface AiSettings {
   model: string;
   targetLang: string;
   systemPrompt: string;
+  preferredVision?: string;
 }
 
 export type ReadingTheme = 'light' | 'sepia' | 'green' | 'dark';
@@ -268,7 +270,30 @@ export interface PaperNote {
   updatedAt: number;
 }
 
+export type ReadingScope = 'auto' | 'selection' | 'page' | 'full';
+
+export interface ReadingImage {
+  page: number;
+  label: string;
+  url: string;
+  rect?: number[];
+}
+
+export interface ReadingCitation {
+  page: number;
+  quote: string;
+  image?: boolean;
+  rects?: number[][];
+  rect?: number[];
+  caution?: string;
+}
+
 export interface ChatMessage {
+  image?: ReadingImage;
+  sources?: ReadingCitation[];
+  materials?: string;
+  deepRead?: boolean;
+  topic?: string;
   id: string;
   role: 'user' | 'assistant';
   content: string;

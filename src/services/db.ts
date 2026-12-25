@@ -42,6 +42,10 @@ interface TranslationRecord {
 }
 
 interface ZotInkDB extends DBSchema {
+  readingIndexes: {
+    key: string;
+    value: { version: string; pages: import('./readingIndex').ReadingPage[] };
+  };
   settings: {
     key: string;
     value: AppSettings;
@@ -101,8 +105,9 @@ let dbPromise: Promise<IDBPDatabase<ZotInkDB>> | null = null;
 
 export function getDb(): Promise<IDBPDatabase<ZotInkDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<ZotInkDB>('zotink-reader-db', 3, {
+    dbPromise = openDB<ZotInkDB>('zotink-reader-db', 4, {
       upgrade(db) {
+        if (!db.objectStoreNames.contains('readingIndexes')) db.createObjectStore('readingIndexes');
         if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings');
         if (!db.objectStoreNames.contains('collections')) {
           db.createObjectStore('collections', { keyPath: 'key' });
@@ -389,11 +394,13 @@ export async function saveCachedTextAttachment(
 export async function deleteCachedPdf(attachmentKey: string): Promise<void> {
   const db = await getDb();
   await db.delete('pdfBlobs', attachmentKey);
+  await db.delete('readingIndexes', attachmentKey);
 }
 
 export async function clearAllCachedPdfs(): Promise<void> {
   const db = await getDb();
   await db.clear('pdfBlobs');
+  await db.clear('readingIndexes');
 }
 
 export async function clearAllTranslationCaches(): Promise<void> {

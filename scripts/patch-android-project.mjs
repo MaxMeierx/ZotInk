@@ -6,9 +6,10 @@
  *
  * Applies:
  * 1. AndroidManifest.xml: cleartext HTTP (LAN WebDAV/Ollama), largeHeap (big PDFs), adjustResize
- * 2. res/values/styles.xml: launch-screen fullscreen to avoid status bar flash
- * 3. MainActivity.java: immersive fullscreen hiding status + navigation bars
- *    (BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE + display cutout shortEdges)
+ * 2. res/values/styles.xml: transparent system bars + launch-screen fullscreen
+ * 3. MainActivity.java: true edge-to-edge immersive fullscreen (hides status & navigation bars
+ *    with swipe-to-reveal, draws into cutout/landscape top edges with no blank strip, preserves IME resize)
+ * 4. app/build.gradle: synchronizes versionName & monotonic versionCode from tag / package.json
  */
 
 import fs from 'node:fs';
@@ -29,7 +30,37 @@ function findFileRecursive(dir, targetName) {
   return null;
 }
 
-export function patchAndroidAppProject(androidDir) {
+export function resolveAndroidVersion(rootDir = process.cwd()) {
+  let raw = (process.env.ZOTINK_VERSION || '').trim();
+  if (!raw && process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME) {
+    raw = process.env.GITHUB_REF_NAME.trim();
+  }
+  if (!raw) {
+    const pkgPath = path.join(rootDir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (typeof pkg.version === 'string' && pkg.version.trim()) {
+          raw = pkg.version.trim();
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const versionName = (raw || '1.0.0').replace(/^v/i, '');
+  const parts = versionName.split(/[^0-9]+/).filter(Boolean).map(Number);
+  const major = Number.isFinite(parts[0]) ? parts[0] : 1;
+  const minor = Number.isFinite(parts[1]) ? parts[1] : 0;
+  const patch = Number.isFinite(parts[2]) ? parts[2] : 0;
+  // Always strictly greater than Capacitor's template default versionCode 1
+  const versionCode = Math.max(2, major * 10000 + minor * 100 + patch);
+  return { versionName, versionCode };
+}
+
+export function patchAndroidAppProject(androidDir, rootDir = process.cwd()) {
+  const { versionName, versionCode } = resolveAndroidVersion(rootDir);
+
   // 1. AndroidManifest.xml
   const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
   if (fs.existsSync(manifestPath)) {
@@ -49,20 +80,35 @@ export function patchAndroidAppProject(androidDir) {
     fs.writeFileSync(manifestPath, manifest, 'utf8');
   }
 
-  // 2. styles.xml (avoid status bar flash during splash launch)
+  // 2. styles.xml (transparent system bar backgrounds + launch-screen fullscreen)
   const stylesPath = path.join(androidDir, 'app', 'src', 'main', 'res', 'values', 'styles.xml');
   if (fs.existsSync(stylesPath)) {
     let styles = fs.readFileSync(stylesPath, 'utf8');
+    if (!styles.includes('android:windowDrawsSystemBarBackgrounds')) {
+      styles = styles.replace(
+        /(<style name="AppTheme\.NoActionBar"[^>]*>)/,
+        '$1\n        <item name="android:statusBarColor">@android:color/transparent</item>\n        <item name="android:navigationBarColor">@android:color/transparent</item>\n        <item name="android:windowDrawsSystemBarBackgrounds">true</item>',
+      );
+    }
     if (!styles.includes('android:windowFullscreen')) {
       styles = styles.replace(
         /(<style name="AppTheme\.NoActionBarLaunch"[^>]*>)/,
         '$1\n        <item name="android:windowFullscreen">true</item>',
       );
-      fs.writeFileSync(stylesPath, styles, 'utf8');
     }
+    fs.writeFileSync(stylesPath, styles, 'utf8');
   }
 
-  // 3. MainActivity.java (true immersive fullscreen: hide status & navigation bars, swipe to reveal)
+  // 3. app/build.gradle (sync versionCode & versionName)
+  const appBuildGradlePath = path.join(androidDir, 'app', 'build.gradle');
+  if (fs.existsSync(appBuildGradlePath)) {
+    let gradle = fs.readFileSync(appBuildGradlePath, 'utf8');
+    gradle = gradle.replace(/\bversionCode\s+\d+/, `versionCode ${versionCode}`);
+    gradle = gradle.replace(/\bversionName\s+"[^"]*"/, `versionName "${versionName}"`);
+    fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
+  }
+
+  // 4. MainActivity.java (edge-to-edge + immersive fullscreen + IME-only bottom inset)
   const javaRoot = path.join(androidDir, 'app', 'src', 'main', 'java');
   const mainActivityPath = findFileRecursive(javaRoot, 'MainActivity.java');
   if (mainActivityPath) {
@@ -71,9 +117,15 @@ export function patchAndroidAppProject(androidDir) {
     const pkgName = pkgMatch ? pkgMatch[1].trim() : 'com.zotink.reader';
     const patchedJava = `package ${pkgName};
 
+import android.content.res.Configuration;
+import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.WindowManager;
+import androidx.core.graphics.Insets;
+import androidx.core.view.OnApplyWindowInsetsListener;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -83,6 +135,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setupEdgeToEdgeInsets();
         applyImmersiveFullscreen();
     }
 
@@ -100,9 +153,45 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyImmersiveFullscreen();
+    }
+
+    private void setupEdgeToEdgeInsets() {
+        if (getWindow() == null) return;
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            getWindow().setStatusBarContrastEnforced(false);
+            getWindow().setNavigationBarContrastEnforced(false);
+        }
+
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            ViewCompat.setOnApplyWindowInsetsListener(content, new OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsetsCompat onApplyWindowInsets(View v, WindowInsetsCompat windowInsets) {
+                    Insets imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                    v.setPadding(0, 0, 0, imeInsets.bottom);
+                    return WindowInsetsCompat.CONSUMED;
+                }
+            });
+            ViewCompat.requestApplyInsets(content);
+        }
+    }
+
     private void applyImmersiveFullscreen() {
         if (getWindow() == null) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            getWindow().setAttributes(lp);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -121,10 +210,14 @@ public class MainActivity extends BridgeActivity {
 `;
     fs.writeFileSync(mainActivityPath, patchedJava, 'utf8');
   }
+
+  return { versionName, versionCode };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const androidDir = path.resolve(process.argv[2] || path.join(process.cwd(), 'android'));
-  patchAndroidAppProject(androidDir);
-  console.log(`✓ 已写入安卓清单与沉浸式全屏配置：${androidDir}`);
+  const { versionName, versionCode } = patchAndroidAppProject(androidDir);
+  console.log(
+    `✓ 已写入安卓清单、全屏边缘延伸与版本配置（v${versionName} / versionCode=${versionCode}）：${androidDir}`,
+  );
 }

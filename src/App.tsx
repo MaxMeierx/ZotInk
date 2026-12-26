@@ -44,6 +44,7 @@ import {
   downloadTextAttachmentFromWebDav,
 } from './services/webdav';
 import { fetchEasyScholarRank, normalizePublicationName } from './services/easyscholar';
+import { isNativeApp } from './services/http';
 import { LibraryView } from './components/LibraryView';
 import { PdfReaderView } from './components/PdfReaderView';
 import {
@@ -167,6 +168,7 @@ export function App() {
     const root = document.documentElement;
     root.setAttribute('data-ui-theme', settings.reader.uiTheme || 'light');
     root.setAttribute('data-ui-accent', settings.reader.uiAccent || 'blue');
+    root.setAttribute('data-native-fullscreen', isNativeApp() ? 'true' : 'false');
   }, [settings.reader.uiTheme, settings.reader.uiAccent]);
 
   const reloadLocalLibrary = useCallback(async () => {
@@ -638,7 +640,7 @@ export function App() {
   }, [activePaper, journalRankMap]);
 
   return (
-    <div className="h-[100dvh] w-screen overflow-hidden bg-slate-50">
+    <div className="h-full w-full overflow-hidden bg-slate-50">
       {!session || !activePaper ? (
         <LibraryView
           settings={settings}

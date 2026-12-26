@@ -26,12 +26,14 @@ import {
   loadSettings,
   putItems,
   putNote,
+  updateStoredNote,
   saveCachedPdf,
   saveCachedTextAttachment,
   saveReadingProgress,
   saveSettings,
 } from './services/db';
 import {
+  DeleteConflictError,
   deleteMarkdownAttachmentInZotero,
   deleteNoteFromZotero,
   downloadPdfFromZoteroStorage,
@@ -171,7 +173,9 @@ export function App() {
   }, [session?.attachmentKey]);
 
   const progressSyncTimerRef = useRef<number | null>(null);
+  const progressSyncPaperRef = useRef<string | null>(null);
   const autoSyncInitRef = useRef(false);
+  const syncInFlight = useRef(false);
 
   // Apply global UI surface theme & accent palette onto <html>
   useEffect(() => {
@@ -212,9 +216,18 @@ export function App() {
   }, [reloadLocalLibrary]);
 
   const handleUpdateSettings = useCallback(async (next: AppSettings) => {
-    setSettings(next);
+    const changed = settings.zotero.userId !== next.zotero.userId;
+    if (changed && syncInFlight.current) throw new Error('同步完成后才能切换账号');
     await saveSettings(next);
-  }, []);
+    if (changed) {
+      if (progressSyncTimerRef.current) window.clearTimeout(progressSyncTimerRef.current);
+      setSession(null);
+      setSecondaryPdf(null);
+      setMdViewer(null);
+      autoSyncInitRef.current = false;
+      await reloadLocalLibrary();
+    } else setSettings(next);
+  }, [settings.zotero.userId, reloadLocalLibrary]);
 
   const handleCycleUiTheme = useCallback(() => {
     const order: UiThemeMode[] = ['light', 'warm', 'dark'];
@@ -287,18 +300,22 @@ export function App() {
         if (!silent) setSettingsOpen(true);
         return;
       }
+      if (syncInFlight.current) return;
+      syncInFlight.current = true;
       setSyncing(true);
       if (!silent) setErrorBanner(null);
       setSyncProgress(forceFull ? '正在全量刷新 Zotero 文库...' : '正在同步 Zotero...');
       try {
         const draftSettings = structuredClone(settings);
-        await syncZoteroLibrary(draftSettings, setSyncProgress, forceFull);
+        const result = await syncZoteroLibrary(draftSettings, setSyncProgress, forceFull);
         await reloadLocalLibrary();
+        if (result.warnings.length) setErrorBanner(result.warnings.join('。'));
       } catch (err) {
         if (!silent) {
           setErrorBanner(err instanceof Error ? err.message : 'Zotero 同步失败');
         }
       } finally {
+        syncInFlight.current = false;
         setSyncing(false);
         setSyncProgress('');
       }
@@ -308,7 +325,7 @@ export function App() {
 
   // Auto-sync lifecycle when syncMode === 'auto'
   useEffect(() => {
-    if (!settingsLoaded) return;
+    if (!settingsLoaded || settingsOpen) return;
     if (settings.zotero.syncMode !== 'auto' || !settings.zotero.apiKey) return;
 
     if (!autoSyncInitRef.current) {
@@ -323,7 +340,7 @@ export function App() {
     }, 5 * 60 * 1000);
 
     return () => window.clearInterval(timer);
-  }, [settingsLoaded, settings.zotero.syncMode, settings.zotero.apiKey, handleSyncZotero]);
+  }, [settingsLoaded, settingsOpen, settings.zotero.syncMode, settings.zotero.apiKey, handleSyncZotero]);
 
   const handleToggleSyncMode = useCallback(() => {
     const nextMode = settings.zotero.syncMode === 'auto' ? 'manual' : 'auto';
@@ -465,7 +482,7 @@ export function App() {
       setOpeningAttachmentKey(attachment.key);
       try {
         const cached = await getCachedTextAttachment(attachment.key);
-        if (cached) {
+        if (cached && (attachment.isLocalOnly || cached.version === attachment.version)) {
           setMdViewer({
             paper,
             attachment,
@@ -485,7 +502,7 @@ export function App() {
           content = await downloadTextAttachmentFromZoteroStorage(settings, attachment.key);
         }
 
-        await saveCachedTextAttachment(attachment.key, filename, content);
+        await saveCachedTextAttachment(attachment.key, filename, content, attachment.version);
         setMdViewer({ paper, attachment, title: filename, content });
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : '打开 Markdown 附件失败');
@@ -537,6 +554,9 @@ export function App() {
       setItems((prev) => prev.map((it) => (it.key === updated.key ? updated : it)));
 
       if (patch.readingStatus) {
+        if (progressSyncTimerRef.current && progressSyncPaperRef.current === paper.key) {
+          window.clearTimeout(progressSyncTimerRef.current);
+        }
         const pdfAttKey =
           paper.pdfAttachmentKey ||
           (paper.isLocalOnly ? paper.key : items.find((it) => it.itemType === 'attachment' && it.parentItem === paper.key && (it.contentType === 'application/pdf' || it.filename?.toLowerCase().endsWith('.pdf')))?.key);
@@ -588,16 +608,28 @@ export function App() {
       setActiveNoteId(null);
       return;
     }
+    let cancelled = false;
     getNotesByParent(activePaper.key).then((list) => {
+      if (cancelled) return;
       const sorted = list
         .filter((n) => n.syncStatus !== 'pending_delete')
         .sort((a, b) => b.updatedAt - a.updatedAt);
-      setPaperNotes(sorted);
+      // The editor updates React before its IndexedDB write finishes.
+      setPaperNotes(prev => {
+        const drafts = new Map(prev.filter(n => n.parentItemKey === activePaper.key &&
+          (n.syncStatus === 'pending_update' || n.syncStatus === 'pending_create')).map(n => [n.id, n]));
+        return sorted.map(n => {
+          const draft = drafts.get(n.id);
+          return draft && draft.updatedAt >= n.updatedAt &&
+            (draft.markdown !== n.markdown || draft.title !== n.title) ? draft : n;
+        });
+      });
       setActiveNoteId((prev) =>
         prev && sorted.some((n) => n.id === prev) ? prev : sorted[0]?.id || null,
       );
     });
-  }, [activePaper?.key]);
+    return () => { cancelled = true; };
+  }, [activePaper?.key, settings.zotero.lastSyncedAt]);
 
   // Append text/screenshot/AI Q&A directly into the selected active note (auto-creates user note if none)
   const handleAppendToActiveNote = useCallback(
@@ -616,13 +648,16 @@ export function App() {
           updatedAt: Date.now(),
         };
       }
-      const updated: PaperNote = {
-        ...target,
-        markdown: `${target.markdown.trimEnd()}\n\n${snippet.trim()}`.trimStart(),
-        syncStatus: target.zoteroKey ? 'pending_update' : 'pending_create',
-        updatedAt: Date.now(),
-      };
-      await putNote(updated);
+      const updated = await updateStoredNote(target.id, current => {
+        const base = current ?? target;
+        if (base.syncStatus === 'pending_delete') return undefined;
+        return {
+          ...base, markdown: (base.markdown.trimEnd() + '\n\n' + snippet.trim()).trimStart(),
+          syncStatus: base.zoteroKey ? 'pending_update' : 'pending_create',
+          updatedAt: Date.now(),
+        };
+      });
+      if (!updated) return '';
       setPaperNotes((prev) => {
         const exists = prev.some((x) => x.id === updated.id);
         return exists ? prev.map((x) => (x.id === updated.id ? updated : x)) : [updated, ...prev];
@@ -653,6 +688,7 @@ export function App() {
         try {
           await deleteNoteFromZotero(settings, note, {
             deleteLinkedAttachment: options.deleteLinkedAttachment,
+            confirmChanged: keys => window.confirm('以下远端笔记或附件已有更新，仍要删除最新版本吗？\n' + keys),
           });
           removeFromState();
           if (options.deleteLinkedAttachment) {
@@ -661,9 +697,13 @@ export function App() {
           return options.deleteLinkedAttachment && note.attachmentKey
             ? '已同时删除本地笔记、Zotero 子笔记及关联 .md 附件'
             : '已同时删除本地及 Zotero 端笔记';
-        } catch {
+        } catch (err) {
+          if (err instanceof DeleteConflictError) return err.message;
           // Offline or API error: queue as pending_delete so next sync deletes remotely
-          await putNote({ ...note, syncStatus: 'pending_delete', updatedAt: Date.now() });
+          await putNote({ ...note, syncStatus: 'pending_delete',
+            deleteUserId: settings.zotero.userId,
+            deleteWebDav: { url: settings.webdav.url, username: settings.webdav.username },
+            deleteLinkedAttachment: options.deleteLinkedAttachment, updatedAt: Date.now() });
           removeFromState();
           return '当前离线或同步受限：已从本地移除并加入 Zotero 待删队列，下次同步自动删除';
         }
@@ -726,11 +766,14 @@ export function App() {
         if (progressSyncTimerRef.current) {
           window.clearTimeout(progressSyncTimerRef.current);
         }
+        progressSyncPaperRef.current = activePaper.key;
         progressSyncTimerRef.current = window.setTimeout(() => {
           void syncReadingProgressToZoteroExtra(settings, activePaper, record).then((updated) => {
             if (updated) {
               setItems((prev) => prev.map((it) => (it.key === updated.key ? updated : it)));
             }
+          }).catch(() => {
+            setErrorBanner('阅读进度已保存在本机，暂时无法同步到 Zotero');
           });
         }, 4000);
       }
@@ -772,6 +815,12 @@ export function App() {
         />
       ) : (
         <div className="flex h-full w-full overflow-hidden relative">
+          {errorBanner && (
+            <button type="button" onClick={() => setErrorBanner(null)} role="alert"
+              className="absolute left-1/2 top-14 z-40 max-w-[90%] -translate-x-1/2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900 shadow">
+              {errorBanner} · 点击关闭
+            </button>
+          )}
           {/* Primary PDF Reader */}
           <div className="flex-1 min-w-0 h-full">
             <PdfReaderView
@@ -1043,12 +1092,18 @@ export function App() {
                       key: mdViewer.attachment.key,
                       version: mdViewer.attachment.version,
                       parentItem: mdViewer.paper.key,
+                      originalContent: mdViewer.content,
                     },
                     nextFilename,
                     nextContent,
                   );
+                  setPaperNotes(prev => prev.map(n =>
+                    n.attachmentKey === res.attachmentKey ? {
+                      ...n, attachmentVersion: res.attachmentVersion, attachmentFilename: res.filename,
+                      attachmentNeedsReview: n.markdown !== nextContent,
+                    } : n));
                   setMdViewer((prev) =>
-                    prev
+                    prev && prev.attachment.key === res.attachmentKey
                       ? {
                           ...prev,
                           title: res.filename,
@@ -1073,9 +1128,12 @@ export function App() {
                   const existing = paperNotes.find(
                     (n) => n.attachmentKey === mdViewer.attachment.key,
                   );
+                  if (existing && existing.markdown !== content &&
+                      !window.confirm('载入附件将替换同一篇本机笔记的内容，确定继续吗？')) return;
                   const noteObj: PaperNote = existing
                     ? {
                         ...existing,
+                        attachmentNeedsReview: false,
                         title: cleanTitle,
                         markdown: content,
                         attachmentFilename: filename,
@@ -1116,6 +1174,7 @@ export function App() {
                     settings,
                     mdViewer.attachment.key,
                     mdViewer.attachment.version,
+                    () => window.confirm('远端附件已有更新，仍要删除最新版本吗？'),
                   );
                   await reloadLocalLibrary();
                 }
@@ -1137,7 +1196,16 @@ export function App() {
         <SettingsModal
           settings={settings}
           initialTab={settingsInitialTab}
-          onSave={(next) => void handleUpdateSettings(next)}
+          onSave={handleUpdateSettings}
+          syncing={syncing}
+          onRestored={() => {
+            if (progressSyncTimerRef.current) window.clearTimeout(progressSyncTimerRef.current);
+            setSession(null);
+            setSecondaryPdf(null);
+            setMdViewer(null);
+            autoSyncInitRef.current = false;
+            void reloadLocalLibrary();
+          }}
           onCacheCleared={() => void reloadLocalLibrary()}
           onClose={() => setSettingsOpen(false)}
         />

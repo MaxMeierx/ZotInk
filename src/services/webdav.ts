@@ -186,69 +186,101 @@ export async function downloadTextAttachmentFromWebDav(
   return { content, filename };
 }
 
-/**
- * Uploads an attachment file to Zotero WebDAV as `<attachmentKey>.zip` + `<attachmentKey>.prop`.
- * Fully compatible with Zotero desktop's WebDAV sync format.
- */
+interface DavSnapshot {
+  data: Blob;
+  condition: Record<string, string>;
+}
+
+async function readDavFile(url: string, headers: Record<string, string>): Promise<DavSnapshot> {
+  const res = await smartFetch(url, { headers, useProxy: true });
+  if (!res.ok) throw new Error('读取 WebDAV 原文件失败，已停止覆盖（HTTP ' + res.status + '）');
+  const tag = res.headers.get('ETag');
+  const modified = res.headers.get('Last-Modified');
+  const condition: Record<string, string> = {};
+  if (tag && !tag.startsWith('W/')) condition['If-Match'] = tag;
+  else if (modified) condition['If-Unmodified-Since'] = modified;
+  else throw new Error('WebDAV 未提供文件版本信息，无法安全覆盖，请另存为新附件');
+  return { data: await res.blob(), condition };
+}
+
+interface AttachmentReplacement {
+  originalContent?: string;
+  originalHash?: string;
+  commit: (md5: string, mtime: number) => Promise<void>;
+}
+
 export async function uploadAttachmentToWebDav(
   webdav: WebDavSettings,
   attachmentKey: string,
   filename: string,
   content: Uint8Array,
+  replace?: AttachmentReplacement,
 ): Promise<{ md5: string; mtime: number }> {
   const base = normalizeZoteroWebDavBase(webdav.url);
-  if (!base) {
-    throw new Error('WebDAV 地址未配置');
+  if (!base) throw new Error('WebDAV 地址未配置');
+  const auth = buildAuthHeader(webdav);
+  const zipUrl = base + '/' + attachmentKey + '.zip';
+  const propUrl = base + '/' + attachmentKey + '.prop';
+  const previous = replace ? await Promise.all([readDavFile(zipUrl, auth), readDavFile(propUrl, auth)]) : undefined;
+  if (replace && previous) {
+    const archive = await JSZip.loadAsync(await previous[0].data.arrayBuffer());
+    const entries = Object.values(archive.files).filter(entry => !entry.dir);
+    if (entries.length !== 1) throw new Error('附件包中包含多个文件或为空，已停止覆盖');
+    const bytes = await entries[0].async('arraybuffer');
+    const hash = SparkMD5.ArrayBuffer.hash(bytes);
+    const propHash = (await previous[1].data.text()).match(/<hash>([a-f0-9]+)<\/hash>/i)?.[1];
+    if ((propHash && hash !== propHash.toLowerCase()) ||
+        (replace.originalHash && hash !== replace.originalHash.toLowerCase()) ||
+        (replace.originalContent !== undefined && new TextDecoder().decode(bytes) !== replace.originalContent)) {
+      throw new Error('WebDAV 文件已变化，已停止覆盖，请重新打开附件核对');
+    }
   }
 
   const zip = new JSZip();
   zip.file(filename, content);
   const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
-  // Wrap as File so CapacitorHttp's native-bridge detects `body instanceof File`
-  // and transfers raw binary ZIP bytes via Base64 (`bodyType: "file"`) without UTF-8 corruption.
-  const zipPayload: BodyInit =
-    typeof File !== 'undefined'
-      ? new File([zipBlob], `${attachmentKey}.zip`, { type: 'application/zip' })
-      : zipBlob;
-
-  const exactBuffer = content.buffer.slice(
-    content.byteOffset,
-    content.byteOffset + content.byteLength,
-  ) as ArrayBuffer;
-  const md5 = SparkMD5.ArrayBuffer.hash(exactBuffer);
+  const md5 = SparkMD5.ArrayBuffer.hash(content.slice().buffer);
   const mtime = Date.now();
-  const propXml = `<properties version="1"><mtime>${mtime}</mtime><hash>${md5}</hash></properties>`;
+  const prop = new Blob(['<properties version="1"><mtime>' + mtime + '</mtime><hash>' + md5 + '</hash></properties>']);
 
-  const authHeaders = buildAuthHeader(webdav);
-
-  const zipRes = await smartFetch(`${base}/${attachmentKey}.zip`, {
-    method: 'PUT',
-    headers: {
-      ...authHeaders,
-      'Content-Type': 'application/zip',
-    },
-    body: zipPayload,
-    useProxy: true,
-  });
-
-  if (!zipRes.ok && zipRes.status !== 201 && zipRes.status !== 204) {
-    throw new Error(`上传 ${attachmentKey}.zip 到 WebDAV 失败（HTTP ${zipRes.status}）`);
+  async function put(url: string, data: Blob, condition: Record<string, string>) {
+    const binary = url === zipUrl;
+    const type = binary ? 'application/zip' : 'application/xml; charset=utf-8';
+    const res = await smartFetch(url, {
+      method: 'PUT', useProxy: true, headers: { ...auth, ...condition, 'Content-Type': type },
+      // CapacitorHttp requires File for binary uploads.
+      body: binary ? new File([data], attachmentKey + '.zip', { type }) : await data.text(),
+    });
+    if (!res.ok) throw new Error('写入 WebDAV 失败（HTTP ' + res.status + '）');
   }
 
-  const propRes = await smartFetch(`${base}/${attachmentKey}.prop`, {
-    method: 'PUT',
-    headers: {
-      ...authHeaders,
-      'Content-Type': 'application/xml; charset=utf-8',
-    },
-    body: propXml,
-    useProxy: true,
-  });
-
-  if (!propRes.ok && propRes.status !== 201 && propRes.status !== 204) {
-    throw new Error(`上传 ${attachmentKey}.prop 到 WebDAV 失败（HTTP ${propRes.status}）`);
+  const undo: Array<() => Promise<void>> = [];
+  async function write(url: string, data: Blob, old?: DavSnapshot) {
+    await put(url, data, old?.condition ?? { 'If-None-Match': '*' });
+    undo.push(async () => {
+      const current = await readDavFile(url, auth);
+      // Never revert another writer's subsequent changes.
+      const actual = new Uint8Array(await current.data.arrayBuffer());
+      const sent = new Uint8Array(await data.arrayBuffer());
+      if (actual.length !== sent.length || !actual.every((value, i) => value === sent[i])) {
+        throw new Error('文件已再次变化');
+      }
+      if (old) return put(url, old.data, current.condition);
+      const res = await smartFetch(url, { method: 'DELETE', headers: { ...auth, ...current.condition }, useProxy: true });
+      if (!res.ok) throw new Error('清理失败');
+    });
   }
-
+  try {
+    await write(zipUrl, zipBlob, previous?.[0]);
+    await write(propUrl, prop, previous?.[1]);
+    await replace?.commit(md5, mtime);
+  } catch (error) {
+    const results = await Promise.allSettled(undo.map(revert => revert()));
+    if (results.some(result => result.status === 'rejected')) {
+      throw new Error('未能完整回滚 WebDAV 文件，请保留本地内容并核对远端附件');
+    }
+    throw error;
+  }
   return { md5, mtime };
 }
 

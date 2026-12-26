@@ -1038,7 +1038,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           {/* Prominent Reading Progress Indicator (supports Zotero Extra, Read_Status & Annotations!) */}
                           {(() => {
                             const status = resolvePaperReadingStatus(paper, progress);
-                            if (progress && progress.totalPages > 0) {
+                            if (status !== 'unread' && progress && progress.totalPages > 0) {
                               return (
                                 <div
                                   className={`flex items-center gap-2 rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${

@@ -1,5 +1,5 @@
-export const APP_VERSION = '1.3.1';
-export const APP_VERSION_NAME = 'v1.3.1';
+export const APP_VERSION = '1.3.2';
+export const APP_VERSION_NAME = 'v1.3.2';
 export const APP_RELEASE_DATE = '2026-12-26';
 
 export interface VersionChangelogItem {
@@ -10,6 +10,18 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v1.3.2',
+    date: APP_RELEASE_DATE,
+    title: '笔记同步与备份恢复保护',
+    highlights: [
+      '同步时保留新输入的内容。缺卷会单独提示并重试，其他文献继续同步。离线删除遇到远端修改时暂停并提示核对。',
+      '更新文献时保留其他设备修改的标签、分类和附加信息，明确标为未读的文献不再因批注变成在读。',
+      '更新 Markdown 附件前检查 Zotero 版本和 WebDAV 原文件，可对比冲突内容或另存为新附件。',
+      '备份默认不含密钥和密码。覆盖前检查备份并保留本机快照，恢复后重新拉取文献库。',
+      '切换账号时分开保管笔记和批注。恢复备份后暂停历史删除任务，避免误删。',
+    ],
+  },
   {
     version: 'v1.3.1',
     date: APP_RELEASE_DATE,

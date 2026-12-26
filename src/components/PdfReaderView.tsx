@@ -1198,6 +1198,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         const marked: PaperAnnotation = {
           ...ann,
           syncStatus: 'pending_delete',
+          deleteUserId: settings.zotero.userId,
           updatedAt: Date.now(),
         };
         await putAnnotation(marked);
@@ -1209,7 +1210,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       }
       setActiveAnn(null);
     },
-    [attachmentKey, maybeAutoSync],
+    [attachmentKey, maybeAutoSync, settings.zotero.userId],
   );
 
   const handleUndoLastAnnotation = useCallback(async () => {

@@ -79,11 +79,14 @@ import {
   getCustomFiguresByAttachment,
   getNotesByParent,
   putNote,
+  mergeNoteReceipt,
+  updateStoredNote,
   saveChatSessions,
 } from '../services/db';
 import { LiveMarkdownEditor } from './LiveMarkdownEditor';
 import {
   NoteConflictError,
+  fetchRemoteNoteFromZotero,
   extractJournalBadges,
   formatDisplayTag,
   syncNoteToZotero,
@@ -130,7 +133,7 @@ interface RightAssistantDrawerProps {
   paperNotes: PaperNote[];
   activeNoteId: string | null;
   onSelectActiveNote: (id: string | null) => void;
-  onNotesChange: (next: PaperNote[]) => void;
+  onNotesChange: React.Dispatch<React.SetStateAction<PaperNote[]>>;
   onDeleteNote: (
     note: PaperNote,
     options?: { deleteRemote?: boolean; deleteLinkedAttachment?: boolean },
@@ -938,7 +941,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   ): Promise<string> => {
     const currentNotes = await getNotesByParent(paper.key);
     const aiOwnedNotes = currentNotes
-      .filter((n) => n.authorType === 'ai')
+      .filter((n) => n.authorType === 'ai' && n.syncStatus !== 'pending_delete')
       .sort((a, b) => b.updatedAt - a.updatedAt);
 
     let target: PaperNote | undefined;
@@ -987,10 +990,9 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     }
 
     await putNote(savedNote);
-    const updatedList = notes.some((x) => x.id === savedNote.id)
-      ? notes.map((x) => (x.id === savedNote.id ? savedNote : x))
-      : [savedNote, ...notes];
-    onNotesChange(updatedList);
+    onNotesChange(prev => prev.some(x => x.id === savedNote.id)
+      ? prev.map(x => x.id === savedNote.id ? savedNote : x)
+      : [savedNote, ...prev]);
     onSelectActiveNote(savedNote.id);
     return `${verb}《${savedNote.title}》`;
   };
@@ -1068,7 +1070,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       );
     const noteNames = writeNote
       ? notes
-          .filter((n) => n.authorType === 'ai')
+          .filter((n) => n.authorType === 'ai' && n.syncStatus !== 'pending_delete')
           .slice(0, 6)
           .map((n) => n.title.slice(0, 50))
       : [];
@@ -1176,23 +1178,31 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       updatedAt: Date.now(),
     };
     await putNote(newNote);
-    onNotesChange([newNote, ...notes]);
+    onNotesChange(prev => [newNote, ...prev]);
     onSelectActiveNote(newNote.id);
     setNoteEditing(true);
+  };
+
+  const saveNoteEdit = async (base: PaperNote, title: string, markdown: string) => {
+    const updatedAt = Date.now();
+    const edit = (note: PaperNote): PaperNote => ({
+      ...note, title, markdown, updatedAt,
+      syncStatus: note.zoteroKey ? 'pending_update' : 'pending_create',
+    });
+    onNotesChange(prev => prev.map(n => n.id === base.id ? edit(n) : n));
+    // A save receipt may have assigned keys between the input event and this write.
+    await updateStoredNote(base.id, current => {
+      if (!current || current.syncStatus === 'pending_delete') return undefined;
+      if (current.syncStatus === 'synced' && current.markdown !== base.markdown &&
+          current.zoteroVersion !== base.zoteroVersion) return edit(base);
+      return edit(current);
+    });
   };
 
   const handleUpdateNoteMarkdown = async (md: string) => {
     if (!activeNote) return;
     const firstLine = md.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || activeNote.title || '阅读笔记';
-    const updated: PaperNote = {
-      ...activeNote,
-      title: firstLine.replace(/^#+\s*/, '').slice(0, 50),
-      markdown: md,
-      syncStatus: activeNote.zoteroKey ? 'pending_update' : 'pending_create',
-      updatedAt: Date.now(),
-    };
-    onNotesChange(notes.map((n) => (n.id === updated.id ? updated : n)));
-    await putNote(updated);
+    await saveNoteEdit(activeNote, firstLine.replace(/^#+\s*/, '').slice(0, 50), md);
   };
 
   const handleRenameNote = async () => {
@@ -1210,20 +1220,30 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       lines.unshift(`# ${cleanTitle}`, '');
     }
     const nextMd = lines.join('\n');
-    const updated: PaperNote = {
-      ...activeNote,
-      title: cleanTitle,
-      markdown: nextMd,
-      syncStatus: activeNote.zoteroKey ? 'pending_update' : 'pending_create',
-      updatedAt: Date.now(),
-    };
-    onNotesChange(notes.map((n) => (n.id === updated.id ? updated : n)));
-    await putNote(updated);
+    await saveNoteEdit(activeNote, cleanTitle, nextMd);
     setNoteStatusMsg(
-      updated.zoteroKey || updated.attachmentKey
+      activeNote.zoteroKey || activeNote.attachmentKey
         ? `已重命名为《${cleanTitle}》，点击「保存到 Zotero」或更新 .md 附件即可同步远端`
         : `已重命名为《${cleanTitle}》`,
     );
+  };
+
+  const compareRemoteNote = async () => {
+    if (!activeNote?.zoteroKey) return;
+    setSyncingNote(true);
+    setNoteStatusMsg(null);
+    try {
+      const remote = await fetchRemoteNoteFromZotero(settings, activeNote.zoteroKey);
+      setNoteConflict({
+        note: activeNote, remoteKey: remote.key, remoteVersion: remote.version, remoteHtml: remote.html,
+        remoteMarkdown: remote.markdown, remoteTitle: remote.title, remoteDateModified: remote.dateModified,
+        remoteGroupId: remote.groupId, remoteContinuations: remote.continuations,
+      });
+    } catch (error) {
+      setNoteStatusMsg(error instanceof Error ? error.message : '读取远端笔记失败');
+    } finally {
+      setSyncingNote(false);
+    }
   };
 
   const handleSyncNoteToZotero = async () => {
@@ -1232,8 +1252,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     setNoteStatusMsg(null);
     try {
       const res = await syncNoteToZotero(settings, activeNote);
-      onNotesChange(notes.map((n) => (n.id === res.note.id ? res.note : n)));
-      if (res.splitCount > 1) {
+      onNotesChange(prev => prev.map(n => n.id === res.note.id ? mergeNoteReceipt(n, activeNote, res.note) : n));
+      if (res.note.syncStatus !== 'synced') {
+        setNoteStatusMsg('已上传保存时的版本，后续编辑仍保留在本机，请再次保存。');
+      } else if (res.splitCount > 1) {
         setNoteStatusMsg(
           `内容超过 Zotero 单条 250KB 上限，已自动拆分为 ${res.splitCount} 篇关联子笔记同步（在本应用内自动合并显示）${
             res.compressedImages > 0 ? `，并压缩了 ${res.compressedImages} 张截图` : ''
@@ -1261,28 +1283,62 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     if (!noteConflict) return;
     setResolvingConflict(true);
     setNoteStatusMsg(null);
-    try {
-      if (action === 'pull_remote') {
-        const pulled: PaperNote = {
-          ...noteConflict.note,
+    const acceptRemote = async () => {
+      const base = noteConflict.note;
+      const accepted = await updateStoredNote(base.id, current => {
+        if (!current || current.syncStatus === 'pending_delete' || current.title !== base.title ||
+            current.markdown !== base.markdown || current.zoteroVersion !== base.zoteroVersion) return undefined;
+        if (noteConflict.attachmentFilename) {
+          if (current.attachmentKey !== noteConflict.remoteKey ||
+              current.attachmentVersion !== base.attachmentVersion) return undefined;
+          return {
+            ...current, attachmentVersion: noteConflict.remoteVersion,
+            attachmentFilename: noteConflict.attachmentFilename, attachmentNeedsReview: false,
+            title: noteConflict.remoteTitle, markdown: noteConflict.remoteMarkdown,
+            syncStatus: current.zoteroKey ? 'pending_update' : 'pending_create', updatedAt: Date.now(),
+          };
+        }
+        return {
+          ...current,
           zoteroKey: noteConflict.remoteKey,
           zoteroVersion: noteConflict.remoteVersion,
+          continuationKeys: noteConflict.remoteContinuations,
+          splitGroupId: noteConflict.remoteGroupId,
+          deleteConflict: undefined,
           title: noteConflict.remoteTitle,
           markdown: noteConflict.remoteMarkdown,
           html: noteConflict.remoteHtml,
           syncStatus: 'synced',
           updatedAt: Date.now(),
         };
-        await putNote(pulled);
-        onNotesChange(notes.map((n) => (n.id === pulled.id ? pulled : n)));
+      });
+      if (!accepted) throw new Error('本地笔记已变化，已保留最新内容，请重新核对');
+      onNotesChange(prev => prev.map(n => n.id === accepted.id && n.markdown === base.markdown &&
+        n.title === base.title ? accepted : n));
+    };
+    try {
+      if (noteConflict.attachmentFilename) {
+        if (action === 'pull_remote') {
+          await acceptRemote();
+          setNoteStatusMsg('已将核对过的附件内容载入本机笔记');
+        } else {
+          setNoteConflict(null);
+          await handleUploadNoteAsMdAttachment(action === 'save_as_new', noteConflict);
+          return;
+        }
+        setNoteConflict(null);
+      } else if (action === 'pull_remote') {
+        await acceptRemote();
         setNoteConflict(null);
         setNoteStatusMsg('已拉取 Zotero 远端最新版本覆盖本地笔记');
       } else if (action === 'overwrite_remote') {
-        const res = await syncNoteToZotero(settings, noteConflict.note, {
-          forceOverwrite: true,
-          remoteVersion: noteConflict.remoteVersion,
-        });
-        onNotesChange(notes.map((n) => (n.id === res.note.id ? res.note : n)));
+        const res = await syncNoteToZotero(settings, {
+          ...noteConflict.note,
+          continuationKeys: noteConflict.remoteContinuations,
+          splitGroupId: noteConflict.remoteGroupId,
+        }, { remoteVersion: noteConflict.remoteVersion });
+        onNotesChange(prev => prev.map(n => n.id === res.note.id
+          ? mergeNoteReceipt(n, noteConflict.note, res.note) : n));
         setNoteConflict(null);
         setNoteStatusMsg(
           res.splitCount > 1
@@ -1294,48 +1350,48 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         const localCopyNote: PaperNote = {
           ...noteConflict.note,
           title: `${noteConflict.note.title} (本机副本)`.slice(0, 60),
+          deleteConflict: undefined,
+          attachmentKey: undefined,
+          attachmentFilename: undefined,
+          attachmentVersion: undefined,
           zoteroKey: undefined,
           zoteroVersion: undefined,
           continuationKeys: undefined,
           splitGroupId: undefined,
         };
         const res = await syncNoteToZotero(settings, localCopyNote, { saveAsNew: true });
-        const remoteKept: PaperNote = {
-          ...noteConflict.note,
-          zoteroKey: noteConflict.remoteKey,
-          zoteroVersion: noteConflict.remoteVersion,
-          title: noteConflict.remoteTitle,
-          markdown: noteConflict.remoteMarkdown,
-          html: noteConflict.remoteHtml,
-          syncStatus: 'synced',
-          updatedAt: Date.now() - 1,
-        };
-        await putNote(remoteKept);
-        const nextList = [
-          res.note,
-          ...notes.map((n) => (n.id === remoteKept.id ? remoteKept : n)),
-        ];
-        onNotesChange(nextList);
+        onNotesChange(prev => [res.note, ...prev]);
+        await acceptRemote();
         onSelectActiveNote(res.note.id);
         setNoteConflict(null);
         setNoteStatusMsg(`已将本地改动另存为新 Zotero 笔记《${res.note.title}》，远端原笔记已完整保留`);
       }
     } catch (err) {
-      setNoteStatusMsg(err instanceof Error ? err.message : '冲突处理失败');
+      if (err instanceof NoteConflictError) setNoteConflict(err.conflict);
+      else {
+        setNoteConflict(null);
+        setNoteStatusMsg(err instanceof Error ? err.message : '冲突处理失败');
+      }
     } finally {
       setResolvingConflict(false);
     }
   };
 
-  const handleUploadNoteAsMdAttachment = async (forceCreateNew = false) => {
+  const handleUploadNoteAsMdAttachment = async (forceCreateNew = false, reviewed?: NoteSyncConflict) => {
     if (!activeNote) return;
+    if (reviewed && (activeNote.id !== reviewed.note.id || activeNote.markdown !== reviewed.note.markdown ||
+        activeNote.title !== reviewed.note.title || activeNote.attachmentKey !== reviewed.remoteKey)) {
+      setNoteStatusMsg('本地内容已变化，请重新核对附件');
+      return;
+    }
     setMoreNoteMenuOpen(false);
     setUploadingMd(true);
     setNoteStatusMsg(null);
     try {
       const existingAtt =
         !forceCreateNew && activeNote.attachmentKey
-          ? { key: activeNote.attachmentKey, version: activeNote.attachmentVersion }
+          ? { key: activeNote.attachmentKey, version: reviewed?.remoteVersion ?? activeNote.attachmentVersion,
+              note: activeNote, originalContent: reviewed?.remoteMarkdown }
           : undefined;
       const res = await uploadMarkdownNoteAsAttachment(
         settings,
@@ -1344,15 +1400,16 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         activeNote.markdown,
         existingAtt,
       );
-      const updatedNote: PaperNote = {
-        ...activeNote,
+      const link = {
         attachmentKey: res.attachmentKey,
         attachmentVersion: res.attachmentVersion,
         attachmentFilename: res.filename,
-        updatedAt: Date.now(),
+        attachmentNeedsReview: false,
       };
-      await putNote(updatedNote);
-      onNotesChange(notes.map((n) => (n.id === updatedNote.id ? updatedNote : n)));
+      const updatedNote = await updateStoredNote(activeNote.id, current =>
+        current && current.syncStatus !== 'pending_delete' ? { ...current, ...link } : undefined);
+      if (!updatedNote) throw new Error('附件已上传，本地笔记已删除');
+      onNotesChange(prev => prev.map(n => n.id === updatedNote.id ? { ...n, ...link } : n));
       onLibraryMutated?.();
       setNoteStatusMsg(
         res.updatedInPlace
@@ -1360,7 +1417,8 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
           : `已创建 .md 文件附件（${res.filename}）并关联当前笔记（后续可直接原地覆盖更新）`,
       );
     } catch (err) {
-      setNoteStatusMsg(err instanceof Error ? err.message : '上传附件失败');
+      if (err instanceof NoteConflictError) setNoteConflict(err.conflict);
+      else setNoteStatusMsg(err instanceof Error ? err.message : '上传附件失败');
     } finally {
       setUploadingMd(false);
     }
@@ -2992,6 +3050,15 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 </span>
               </div>
 
+              {activeNote.deleteConflict && (
+                <p className="px-3 text-xs text-amber-700">
+                  已暂停之前的删除请求。请核对当前账号和内容，需要删除时请重新确认。
+                  {activeNote.zoteroKey && (
+                    <button type="button" disabled={syncingNote} className="ml-1 font-semibold underline"
+                      onClick={() => void compareRemoteNote()}>核对远端笔记</button>
+                  )}
+                </p>
+              )}
               {/* Live Block-Rendered Editor (KaTeX + Clickable Page-Jump + Screenshot Support!) */}
               <LiveMarkdownEditor
                 markdown={activeNote.markdown}
@@ -3515,9 +3582,9 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
               <div className="flex items-center gap-2 text-amber-900">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
                 <div>
-                  <h3 className="text-sm font-bold">检测到 Zotero 笔记版本冲突</h3>
+                  <h3 className="text-sm font-bold">{noteConflict.attachmentFilename ? '核对 Markdown 附件' : '核对 Zotero 笔记版本'}</h3>
                   <p className="text-[11px] text-amber-800/80">
-                    电脑端 Zotero 与本机同时修改了同一条笔记，请选择保留方式：
+                    {noteConflict.attachmentFilename ? '附件与本机笔记的版本不同，请核对后选择保留方式。' : '对比本机和 Zotero 中的内容，选择保留方式。'}
                   </p>
                 </div>
               </div>
@@ -3543,8 +3610,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                   {noteConflict.note.title}
                 </div>
                 <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl bg-white p-2.5 font-mono text-[11px] leading-relaxed text-slate-700 border border-slate-200/70 thin-scroll">
-                  {noteConflict.note.markdown.slice(0, 1800)}
-                  {noteConflict.note.markdown.length > 1800 ? '\n...(已截断预览)' : ''}
+                  {noteConflict.note.markdown}
                 </pre>
               </div>
 
@@ -3561,8 +3627,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                   {noteConflict.remoteTitle}
                 </div>
                 <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl bg-white p-2.5 font-mono text-[11px] leading-relaxed text-slate-700 border border-slate-200/70 thin-scroll">
-                  {noteConflict.remoteMarkdown.slice(0, 1800)}
-                  {noteConflict.remoteMarkdown.length > 1800 ? '\n...(已截断预览)' : ''}
+                  {noteConflict.remoteMarkdown}
                 </pre>
               </div>
             </div>
@@ -3591,7 +3656,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3.5 py-2 font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
               >
                 {resolvingConflict && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                <span>另存为新笔记（两边都保留）</span>
+                <span>{noteConflict.attachmentFilename ? '另存为新附件' : '另存为新笔记'}（两边都保留）</span>
               </button>
             </div>
           </div>

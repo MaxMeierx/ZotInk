@@ -1,4 +1,4 @@
-import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from 'idb';
 import {
   DEFAULT_SETTINGS,
   type AppSettings,
@@ -24,6 +24,7 @@ interface PdfBlobRecord {
 }
 
 interface TextAttachmentRecord {
+  version?: number;
   attachmentKey: string;
   filename: string;
   content: string;
@@ -52,6 +53,7 @@ interface TranslationRecord {
 }
 
 interface ZotInkDB extends DBSchema {
+  recovery: { key: string; value: ZotInkBackupPayload };
   readingIndexes: {
     key: string;
     value: { version: string; pages: import('./readingIndex').ReadingPage[] };
@@ -119,8 +121,9 @@ let dbPromise: Promise<IDBPDatabase<ZotInkDB>> | null = null;
 
 export function getDb(): Promise<IDBPDatabase<ZotInkDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<ZotInkDB>('zotink-reader-db', 5, {
+    dbPromise = openDB<ZotInkDB>('zotink-reader-db', 6, {
       upgrade(db) {
+        if (!db.objectStoreNames.contains('recovery')) db.createObjectStore('recovery');
         if (!db.objectStoreNames.contains('readingIndexes')) db.createObjectStore('readingIndexes');
         if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings');
         if (!db.objectStoreNames.contains('collections')) {
@@ -174,6 +177,10 @@ export function getDb(): Promise<IDBPDatabase<ZotInkDB>> {
 export async function loadSettings(): Promise<AppSettings> {
   const db = await getDb();
   const saved = await db.get('settings', 'app');
+  return normalizeSettings(saved);
+}
+
+function normalizeSettings(saved?: AppSettings): AppSettings {
   if (!saved) return structuredClone(DEFAULT_SETTINGS);
   const mergedAi = { ...DEFAULT_SETTINGS.ai, ...saved.ai };
   // Smoothly migrate ONLY truly legacy settings that predate `providers` array;
@@ -248,6 +255,11 @@ export async function loadSettings(): Promise<AppSettings> {
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
   const db = await getDb();
+  const current = await db.get('settings', 'app');
+  if (current?.zotero.userId && settings.zotero.userId !== current.zotero.userId) {
+    await switchAccount(normalizeSettings(current), settings);
+    return;
+  }
   await db.put('settings', settings, 'app');
 }
 
@@ -355,6 +367,36 @@ export async function getNotesByParent(parentItemKey: string): Promise<PaperNote
 export async function putNote(note: PaperNote): Promise<void> {
   const db = await getDb();
   await db.put('notes', note);
+}
+
+// Apply only the upload receipt to the latest draft. An editor can keep
+// changing content (or delete the note) while a network request is pending.
+export function mergeNoteReceipt(current: PaperNote, sent: PaperNote, saved: PaperNote): PaperNote {
+  if (current.syncStatus === 'pending_delete') return current;
+  const changed = current.markdown !== sent.markdown || current.title !== sent.title;
+  return {
+    ...current,
+    zoteroKey: saved.zoteroKey,
+    zoteroVersion: saved.zoteroVersion,
+    splitGroupId: saved.splitGroupId,
+    continuationKeys: saved.continuationKeys,
+    html: saved.html,
+    deleteConflict: undefined,
+    syncStatus: changed ? 'pending_update' : 'synced',
+    updatedAt: changed ? current.updatedAt : saved.updatedAt,
+  };
+}
+
+export async function updateStoredNote(
+  id: string,
+  update: (current: PaperNote | undefined) => PaperNote | undefined,
+) {
+  const db = await getDb();
+  const tx = db.transaction('notes', 'readwrite');
+  const next = update(await tx.store.get(id));
+  if (next) await tx.store.put(next);
+  await tx.done;
+  return next;
 }
 
 export async function deleteNoteLocal(id: string): Promise<void> {
@@ -501,11 +543,13 @@ export async function saveCachedTextAttachment(
   attachmentKey: string,
   filename: string,
   content: string,
+  version?: number,
 ): Promise<void> {
   const db = await getDb();
   await db.put('textAttachments', {
     attachmentKey,
     filename,
+    version,
     content,
     updatedAt: Date.now(),
   });
@@ -632,7 +676,7 @@ function stripSecretsFromSettings(settings: AppSettings): AppSettings {
 export async function exportLocalBackup(options?: {
   includeSecrets?: boolean;
 }): Promise<ZotInkBackupPayload> {
-  const includeSecrets = options?.includeSecrets !== false;
+  const includeSecrets = options?.includeSecrets === true;
   const db = await getDb();
   const [
     rawSettings,
@@ -681,106 +725,247 @@ export interface BackupRestoreResult {
   journalRanks: number;
 }
 
+function matchesShape(value: unknown, template: unknown, allowMissing = false): boolean {
+  if (Array.isArray(template)) return Array.isArray(value);
+  if (template && typeof template === 'object') {
+    return !!value && typeof value === 'object' && !Array.isArray(value) && Object.entries(template).every(
+      ([key, example]) => (allowMissing && !(key in value)) || matchesShape(Reflect.get(value, key), example, allowMissing),
+    );
+  }
+  return typeof value === typeof template && (typeof value !== 'number' || Number.isFinite(value));
+}
+
+function validateBackup(payload: unknown): asserts payload is ZotInkBackupPayload {
+  const data = payload as ZotInkBackupPayload;
+  if (data?.schemaVersion !== 1 || typeof data.includesSecrets !== 'boolean' ||
+      !Number.isFinite(Date.parse(data.exportedAt)) || typeof data.appVersion !== 'string' ||
+      !data.settings?.zotero || !data.settings.reader || !Object.keys(data.settings.zotero).length ||
+      !matchesShape(data.settings, DEFAULT_SETTINGS, true) ||
+      (data.settings.ai?.providers && !data.settings.ai.providers.every(p =>
+        matchesShape(p, DEFAULT_SETTINGS.ai.providers[0]) && p.models.every(model => typeof model === 'string'))) ||
+      (data.settings.reader.customInkColors && !data.settings.reader.customInkColors.every(c => typeof c === 'string'))) {
+    throw new Error('备份版本或设置无效，请选择完整的 ZotInk JSON 备份');
+  }
+  function check<T>(name: string, rows: T[], key: keyof T, valid: (row: T) => boolean) {
+    if (!Array.isArray(rows)) throw new Error('备份缺少数据表 ' + name);
+    const seen = new Set<unknown>();
+    for (const row of rows) {
+      const id = row?.[key];
+      if (typeof id !== 'string' || !id.trim() || seen.has(id) || !valid(row)) {
+        throw new Error('备份中有无效或重复记录，所在表为 ' + name);
+      }
+      seen.add(id);
+    }
+  }
+  const hasText = (v: unknown) => typeof v === 'string' && !!v.trim();
+  const validSync = (row: PaperNote | PaperAnnotation) =>
+    ['pending_create', 'pending_update', 'pending_delete', 'synced'].includes(row.syncStatus)
+    && Number.isFinite(row.updatedAt);
+  check('notes', data.notes, 'id', n => validSync(n) && hasText(n.parentItemKey)
+    && typeof n.markdown === 'string' && typeof n.title === 'string'
+    && (!n.continuationKeys || (Array.isArray(n.continuationKeys)
+      && n.continuationKeys.every(part => hasText(part?.key) && Number.isInteger(part.version)))));
+  check('annotations', data.annotations, 'id', a => validSync(a) && hasText(a.attachmentKey)
+    && Number.isInteger(a.position?.pageIndex) && Number.isInteger(a.pageIndex) && hasText(a.type));
+  check('readingProgress', data.readingProgress, 'attachmentKey', r =>
+    hasText(r.paperKey) && Number.isFinite(r.percent) && Number.isInteger(r.currentPage)
+    && Number.isInteger(r.totalPages) && Number.isFinite(r.updatedAt));
+  check('chatSessions', data.chatSessions, 'historyKey', c => Array.isArray(c.sessions)
+    && c.sessions.every(s => hasText(s?.id) && Array.isArray(s.messages)
+      && s.messages.every(m => typeof m?.content === 'string')));
+  check('customFigures', data.customFigures, 'id', f => Number.isInteger(f.pageNumber) && hasText(f.kind));
+  check('localItems', data.localItems, 'key', i => i.isLocalOnly === true && hasText(i.itemType)
+    && typeof i.title === 'string' && Array.isArray(i.collections) && Array.isArray(i.tags));
+  check('journalRanks', data.journalRanks, 'publicationName', r => Number.isFinite(r.updatedAt));
+}
+
+const dataStores = ['notes', 'annotations', 'readingProgress', 'chatSessions', 'customFigures', 'journalRanks'] as const;
+const restoreStores = [...dataStores, 'items', 'collections', 'textAttachments', 'pdfBlobs', 'readingIndexes',
+  'translations', 'chats', 'settings', 'recovery'] as const;
+type RestoreTransaction = IDBPTransaction<ZotInkDB, typeof restoreStores, 'readwrite'>;
+
+async function clearRemoteCache(tx: RestoreTransaction, accountChanged: boolean) {
+  const items = tx.objectStore('items');
+  for (const item of await items.getAll()) {
+    if (!item.isLocalOnly) await items.delete(item.key);
+  }
+  await tx.objectStore('collections').clear();
+  await tx.objectStore('textAttachments').clear();
+  if (accountChanged) {
+    for (const name of ['pdfBlobs', 'readingIndexes', 'translations'] as const) {
+      const store = tx.objectStore(name);
+      for (const key of await store.getAllKeys()) {
+        if (!key.startsWith('local_')) await store.delete(key);
+      }
+    }
+  }
+}
+
+function resetCursor(settings: AppSettings) {
+  settings.zotero.lastLibraryVersion = 0;
+  delete settings.zotero.lastSyncedAt;
+  delete settings.zotero.pendingSplitGroups;
+}
+
+// Restoring a file must never authorize a future DELETE, even for the same account.
+export function cancelPendingDelete(note: PaperNote): PaperNote {
+  return { ...note, syncStatus: note.zoteroKey ? 'pending_update' : 'pending_create',
+    deleteConflict: true, deleteLinkedAttachment: undefined, deleteUserId: undefined, deleteWebDav: undefined };
+}
+
+function pauseRestoredDeletes(data: ZotInkBackupPayload) {
+  data.notes = data.notes.map(note => note.syncStatus === 'pending_delete' ? cancelPendingDelete(note) : note);
+  for (const ann of data.annotations) {
+    if (ann.syncStatus === 'pending_delete') {
+      ann.syncStatus = 'synced';
+      delete ann.deleteUserId;
+    }
+  }
+}
+
+async function snapshot(tx: RestoreTransaction, settings: AppSettings): Promise<ZotInkBackupPayload> {
+  return {
+    schemaVersion: 1, appVersion: APP_VERSION_NAME, exportedAt: new Date().toISOString(),
+    includesSecrets: true, settings,
+    localItems: (await tx.objectStore('items').getAll()).filter(item => item.isLocalOnly),
+    notes: await tx.objectStore('notes').getAll(),
+    annotations: await tx.objectStore('annotations').getAll(),
+    readingProgress: await tx.objectStore('readingProgress').getAll(),
+    chatSessions: await tx.objectStore('chatSessions').getAll(),
+    customFigures: await tx.objectStore('customFigures').getAll(),
+    journalRanks: await tx.objectStore('journalRanks').getAll(),
+  };
+}
+
+// Keep drafts for each account while sharing locally imported PDFs and their notes.
+async function switchAccount(current: AppSettings, next: AppSettings) {
+  const tx = (await getDb()).transaction(restoreStores, 'readwrite');
+  try {
+    const saved = await tx.objectStore('settings').get('app');
+    if (saved?.zotero.userId !== current.zotero.userId) throw new Error('账号已变化，请重新打开设置');
+    const archive = await snapshot(tx, stripSecretsFromSettings(current));
+    archive.includesSecrets = false;
+    archive.localItems = [];
+    archive.journalRanks = [];
+    archive.notes = archive.notes.filter(n => !n.parentItemKey.startsWith('local_'));
+    archive.annotations = archive.annotations.filter(a => !a.attachmentKey.startsWith('local_'));
+    archive.readingProgress = archive.readingProgress.filter(r => !r.paperKey.startsWith('local_'));
+    archive.chatSessions = archive.chatSessions.filter(c => !c.historyKey.startsWith('local_'));
+    archive.customFigures = archive.customFigures.filter(f => !f.attachmentKey?.startsWith('local_'));
+    const recovery = tx.objectStore('recovery');
+    await recovery.put(archive, 'account:' + current.zotero.userId);
+    const incoming = await recovery.get('account:' + next.zotero.userId);
+    if (incoming) {
+      pauseRestoredDeletes(incoming);
+      await recovery.delete('account:' + next.zotero.userId);
+    }
+    for (const name of dataStores) {
+      const store = tx.objectStore(name);
+      for (const record of archive[name]) await store.delete(String(Reflect.get(record, String(store.keyPath))));
+      for (const record of incoming?.[name] ?? []) await store.put(record);
+    }
+    await clearRemoteCache(tx, true);
+    resetCursor(next);
+    await tx.objectStore('settings').put(next, 'app');
+    await tx.done;
+  } catch (error) {
+    try { tx.abort(); } catch { /* already aborted */ }
+    await tx.done.catch(() => {});
+    throw error;
+  }
+}
+
 export async function importLocalBackup(
   payload: unknown,
   mode: 'merge' | 'overwrite' = 'merge',
 ): Promise<BackupRestoreResult> {
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('备份文件格式无效：不是合法的 JSON 对象');
-  }
-  const data = payload as Partial<ZotInkBackupPayload>;
-  if (data.schemaVersion !== 1) {
-    throw new Error('不支持的备份文件版本（仅支持 schemaVersion: 1）');
-  }
-
+  validateBackup(payload);
+  const data = structuredClone(payload);
+  data.settings = normalizeSettings(data.settings);
+  pauseRestoredDeletes(data);
   const db = await getDb();
-  let settingsRestored = false;
-
-  if (data.settings && typeof data.settings === 'object') {
-    if (mode === 'merge' && data.includesSecrets === false) {
-      // Preserve existing local secrets when importing a sanitized backup in merge mode
-      const cur = await loadSettings();
-      const next = structuredClone(data.settings);
-      if (!next.zotero.apiKey) next.zotero.apiKey = cur.zotero.apiKey;
-      if (!next.webdav.password) next.webdav.password = cur.webdav.password;
-      if (!next.easyscholar.secretKey) next.easyscholar.secretKey = cur.easyscholar.secretKey;
-      if (!next.translator.niutransKey) next.translator.niutransKey = cur.translator.niutransKey;
-      if (!next.translator.deeplKey) next.translator.deeplKey = cur.translator.deeplKey;
-      if (!next.translator.caiyunToken) next.translator.caiyunToken = cur.translator.caiyunToken;
-      if (!next.ai.apiKey) next.ai.apiKey = cur.ai.apiKey;
-      const curProvKeys = new Map(cur.ai.providers.map((p) => [p.id, p.apiKey]));
-      next.ai.providers = (next.ai.providers || []).map((p) => ({
-        ...p,
-        apiKey: p.apiKey || curProvKeys.get(p.id) || '',
-      }));
-      await saveSettings(next);
-    } else {
-      await saveSettings(data.settings);
+  const current = await loadSettings();
+  const next = data.includesSecrets ? data.settings : stripSecretsFromSettings(data.settings);
+  const accountChanged = current.zotero.userId !== next.zotero.userId;
+  if (mode === 'merge' && current.zotero.userId && accountChanged) {
+    throw new Error('备份与本机 Zotero 账号不一致，不能合并。请切换至对应账号，或选择覆盖恢复并保留快照。');
+  }
+  // Backup files contain local items only. A cursor from another device would
+  // skip all unchanged papers on the first download.
+  resetCursor(next);
+  if (mode === 'merge' && !data.includesSecrets) {
+    if (next.zotero.userId === current.zotero.userId) {
+      next.zotero.apiKey = current.zotero.apiKey;
     }
-    settingsRestored = true;
+    if (next.webdav.url === current.webdav.url && next.webdav.username === current.webdav.username) {
+      next.webdav.password = current.webdav.password;
+    }
+    next.easyscholar.secretKey = current.easyscholar.secretKey;
+    next.translator.niutransKey = current.translator.niutransKey;
+    if (next.translator.deeplEndpoint === current.translator.deeplEndpoint) {
+      next.translator.deeplKey = current.translator.deeplKey;
+    }
+    next.translator.caiyunToken = current.translator.caiyunToken;
+    if (next.ai.baseUrl === current.ai.baseUrl) next.ai.apiKey = current.ai.apiKey;
+    for (const provider of next.ai.providers) {
+      const local = current.ai.providers.find(p => p.id === provider.id && p.baseUrl === provider.baseUrl);
+      provider.apiKey = local?.apiKey || '';
+    }
   }
 
-  const tx = db.transaction(
-    ['notes', 'annotations', 'readingProgress', 'chatSessions', 'customFigures', 'items', 'journalRanks'],
-    'readwrite',
-  );
-
-  if (mode === 'overwrite') {
-    await Promise.all([
-      tx.objectStore('notes').clear(),
-      tx.objectStore('annotations').clear(),
-      tx.objectStore('readingProgress').clear(),
-      tx.objectStore('chatSessions').clear(),
-      tx.objectStore('customFigures').clear(),
-      tx.objectStore('journalRanks').clear(),
-    ]);
+  const tx = db.transaction(restoreStores, 'readwrite');
+  try {
+    const items = tx.objectStore('items');
+    const stored = normalizeSettings(await tx.objectStore('settings').get('app'));
+    if (stored.zotero.userId !== current.zotero.userId || stored.zotero.apiKey !== current.zotero.apiKey) {
+      throw new Error('恢复期间账号已变化，请重新核对');
+    }
+    if (mode === 'overwrite') {
+      const recovery = await snapshot(tx, stored);
+      await tx.objectStore('recovery').put(recovery, 'beforeRestore');
+      for (const name of dataStores) await tx.objectStore(name).clear();
+      for (const item of recovery.localItems) await items.delete(item.key);
+      // Check collisions before removing the old remote metadata.
+      for (const item of data.localItems) {
+        if (await items.getKey(item.key)) throw new Error('本地条目与 Zotero 条目编号冲突');
+      }
+      await clearRemoteCache(tx, accountChanged);
+    }
+    await tx.objectStore('settings').put(next, 'app');
+    for (const name of dataStores) {
+      const store = tx.objectStore(name);
+      for (const record of data[name]) {
+        const key = String(Reflect.get(record, String(store.keyPath)));
+        const local = mode === 'merge' ? await store.get(key) : undefined;
+        if (local && 'syncStatus' in local && local.syncStatus !== 'synced') continue;
+        if (local && 'updatedAt' in local && 'updatedAt' in record && local.updatedAt > record.updatedAt) continue;
+        await store.put(record);
+      }
+    }
+    for (const item of data.localItems) {
+      const existing = await items.get(item.key);
+      if (existing && !existing.isLocalOnly) throw new Error('本地条目与 Zotero 条目编号冲突');
+      if (!existing) await items.put(item);
+    }
+    await tx.done;
+  } catch (error) {
+    try { tx.abort(); } catch { /* Already aborted by IndexedDB */ }
+    await tx.done.catch(() => {});
+    throw error;
   }
-
-  const notesArr = Array.isArray(data.notes) ? data.notes : [];
-  for (const n of notesArr) {
-    if (n && n.id && n.parentItemKey) await tx.objectStore('notes').put(n);
-  }
-
-  const annsArr = Array.isArray(data.annotations) ? data.annotations : [];
-  for (const a of annsArr) {
-    if (a && a.id && a.attachmentKey) await tx.objectStore('annotations').put(a);
-  }
-
-  const progArr = Array.isArray(data.readingProgress) ? data.readingProgress : [];
-  for (const p of progArr) {
-    if (p && p.attachmentKey) await tx.objectStore('readingProgress').put(p);
-  }
-
-  const chatsArr = Array.isArray(data.chatSessions) ? data.chatSessions : [];
-  for (const c of chatsArr) {
-    if (c && c.historyKey && Array.isArray(c.sessions)) await tx.objectStore('chatSessions').put(c);
-  }
-
-  const figsArr = Array.isArray(data.customFigures) ? data.customFigures : [];
-  for (const f of figsArr) {
-    if (f && f.id) await tx.objectStore('customFigures').put(f);
-  }
-
-  const localItemsArr = Array.isArray(data.localItems) ? data.localItems : [];
-  for (const it of localItemsArr) {
-    if (it && it.key) await tx.objectStore('items').put(it);
-  }
-
-  const ranksArr = Array.isArray(data.journalRanks) ? data.journalRanks : [];
-  for (const r of ranksArr) {
-    if (r && r.publicationName) await tx.objectStore('journalRanks').put(r);
-  }
-
-  await tx.done;
-
   return {
-    settingsRestored,
-    notes: notesArr.length,
-    annotations: annsArr.length,
-    readingProgress: progArr.length,
-    chatSessions: chatsArr.length,
-    customFigures: figsArr.length,
-    localItems: localItemsArr.length,
-    journalRanks: ranksArr.length,
+    settingsRestored: true,
+    notes: data.notes.length, annotations: data.annotations.length,
+    readingProgress: data.readingProgress.length, chatSessions: data.chatSessions.length,
+    customFigures: data.customFigures.length, localItems: data.localItems.length,
+    journalRanks: data.journalRanks.length,
   };
+}
+
+export async function hasRestoreSnapshot() {
+  return (await getDb()).count('recovery', 'beforeRestore').then(count => count > 0);
+}
+
+export async function getRestoreSnapshot() {
+  return (await getDb()).get('recovery', 'beforeRestore');
 }

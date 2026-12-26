@@ -17,27 +17,23 @@ import type {
   ZoteroItem,
 } from '../types';
 import {
+  cancelPendingDelete,
   deleteAnnotationLocal,
-  deleteCollectionLocal,
   deleteItemLocal,
-  deleteNoteLocal,
   deleteTextAttachmentCache,
   getAllAnnotations,
-  getAllCollections,
   getAllItems,
   getAllNotes,
-  getAllReadingProgress,
-  getNotesByParent,
   putAnnotation,
-  putCollections,
   putItems,
-  putNote,
+  mergeNoteReceipt,
+  updateStoredNote,
+  getDb,
+  getCachedTextAttachment,
   saveCachedTextAttachment,
-  saveReadingProgress,
-  saveSettings,
 } from './db';
 import { smartFetch } from './http';
-import { deleteAttachmentFromWebDav, uploadAttachmentToWebDav } from './webdav';
+import { deleteAttachmentFromWebDav, downloadTextAttachmentFromWebDav, uploadAttachmentToWebDav } from './webdav';
 import {
   compressEmbeddedImagesInContent,
   ZOTERO_NOTE_SAFE_CHAR_LIMIT,
@@ -189,12 +185,18 @@ export async function reconcileReadingProgressFromZotero(
   providedItems?: ZoteroItem[],
   providedAnnotations?: PaperAnnotation[],
 ): Promise<ReadingProgress[]> {
-  const [allItems, allAnns, existingList] = await Promise.all([
-    providedItems ? Promise.resolve(providedItems) : getAllItems(),
-    providedAnnotations ? Promise.resolve(providedAnnotations) : getAllAnnotations(),
-    getAllReadingProgress(),
+  const db = await getDb();
+  const [items, anns] = await Promise.all([
+    providedItems ?? getAllItems(), providedAnnotations ?? getAllAnnotations(),
   ]);
+  const tx = db.transaction('readingProgress', 'readwrite');
+  const { records, changes } = mergeReadingProgress(items, anns, await tx.store.getAll());
+  for (const record of changes) await tx.store.put(record);
+  await tx.done;
+  return records;
+}
 
+function mergeReadingProgress(allItems: ZoteroItem[], allAnns: PaperAnnotation[], existingList: ReadingProgress[]) {
   const existingByAtt = new Map<string, ReadingProgress>();
   for (const p of existingList) {
     existingByAtt.set(p.attachmentKey, p);
@@ -235,8 +237,7 @@ export async function reconcileReadingProgressFromZotero(
     const tagStatus = extractReadingStatusFromTags(item.tags);
     const remoteStatus = extraInfo.status || tagStatus;
     const itemModifiedTs = item.dateModified ? Date.parse(item.dateModified) : 0;
-    const remoteTs =
-      extraInfo.statusDate || (Number.isFinite(itemModifiedTs) && itemModifiedTs > 0 ? itemModifiedTs : Date.now());
+    const remoteTs = extraInfo.statusDate || (Number.isFinite(itemModifiedTs) ? itemModifiedTs : 0);
 
     for (let i = 0; i < pdfs.length; i++) {
       const att = pdfs[i];
@@ -247,15 +248,19 @@ export async function reconcileReadingProgressFromZotero(
         annCount > 0 ? Math.max(...attAnns.map((a) => Math.max(0, a.pageIndex ?? 0) + 1)) : 0;
 
       let next: ReadingProgress | null = existing ? { ...existing } : null;
+      // A title or abstract edit updates dateModified but says nothing about
+      // when the user last changed a status tag.
+      const newerStatus = (extraInfo.statusDate ?? 0) > (existing?.updatedAt ?? 0);
+      const protectManual = existing?.source === 'manual_status' && !newerStatus;
 
       // 1. Apply exact progress from Zotero Extra onto primary PDF (or if no local progress yet)
       if (
-        i === 0 &&
+        i === 0 && !protectManual &&
         (extraInfo.totalPages !== undefined || extraInfo.percent !== undefined)
       ) {
         const shouldImportExtra =
           !next ||
-          next.source !== 'local' ||
+          (next.source !== 'local' && next.source !== 'manual_status') ||
           (remoteTs > next.updatedAt + 5000 &&
             (extraInfo.currentPage ?? 0) !== next.currentPage);
         if (shouldImportExtra) {
@@ -278,47 +283,21 @@ export async function reconcileReadingProgressFromZotero(
         }
       }
 
-      // 2. Apply explicit Read_Status / reading tags from Zotero
-      if (i === 0 && remoteStatus) {
-        if (remoteStatus === 'read') {
-          if (!next) {
-            next = {
-              attachmentKey: att.key,
-              paperKey: item.key,
-              currentPage: maxAnnPage,
-              totalPages: 0,
-              percent: 100,
-              status: 'read',
-              source: 'zotero_extra',
-              annotationCount: annCount || undefined,
-              updatedAt: remoteTs,
-            };
-          } else if (next.status !== 'read' && (next.source !== 'local' || remoteTs > next.updatedAt)) {
-            next = {
-              ...next,
-              status: 'read',
-              percent: next.totalPages > 0 ? Math.max(next.percent, 100) : 100,
-            };
-          }
-        } else if (remoteStatus === 'reading') {
-          if (!next) {
-            next = {
-              attachmentKey: att.key,
-              paperKey: item.key,
-              currentPage: maxAnnPage,
-              totalPages: 0,
-              percent: 0,
-              status: 'reading',
-              source: annCount > 0 ? 'annotations' : 'zotero_extra',
-              annotationCount: annCount || undefined,
-              updatedAt: remoteTs,
-            };
-          } else if (!next.status) {
-            next = { ...next, status: 'reading' };
-          }
-        } else if (remoteStatus === 'unread' && next && next.source === 'zotero_extra') {
-          next = { ...next, status: 'unread', percent: 0, currentPage: 0 };
-        }
+      // Explicit status takes precedence over inferred activity. Preserve a
+      // newer local decision until a later remote edit actually supersedes it.
+      if (i === 0 && remoteStatus && !protectManual && (!next ||
+          (next.source !== 'local' && next.source !== 'manual_status') || newerStatus)) {
+        next = {
+          attachmentKey: att.key,
+          paperKey: item.key,
+          currentPage: remoteStatus === 'unread' ? 0 : next?.currentPage || maxAnnPage,
+          totalPages: next?.totalPages ?? 0,
+          percent: remoteStatus === 'unread' ? 0 : remoteStatus === 'read' ? 100 : next?.percent ?? 0,
+          status: remoteStatus,
+          source: 'zotero_extra',
+          annotationCount: annCount,
+          updatedAt: remoteTs,
+        };
       }
 
       // 3. Infer reading activity from synced Zotero PDF annotations if paper has no local progress yet
@@ -343,7 +322,7 @@ export async function reconcileReadingProgressFromZotero(
             next.currentPage === 0 &&
             maxAnnPage > 0 &&
             next.source !== 'local' &&
-            !(next.source === 'manual_status' && next.status === 'unread')
+            next.status !== 'unread'
           ) {
             next = {
               ...next,
@@ -361,11 +340,7 @@ export async function reconcileReadingProgressFromZotero(
     }
   }
 
-  for (const rec of toSave) {
-    await saveReadingProgress(rec);
-  }
-
-  return Array.from(existingByAtt.values());
+  return { records: Array.from(existingByAtt.values()), changes: toSave };
 }
 
 /**
@@ -750,6 +725,69 @@ export function splitMarkdownIntoZoteroChunks(
   });
 }
 
+interface SplitGroupPart {
+  raw: ZoteroRawItem;
+  part: number;
+  total: number;
+  isAiNote: boolean;
+  parentItem: string;
+}
+
+function hasAllParts(parts: SplitGroupPart[]): boolean {
+  const total = parts[0]?.total;
+  return total > 1 && parts.length === total &&
+    new Set(parts.map(p => p.raw.key)).size === total &&
+    parts.every((p, i) => p.total === total && p.part === i + 1 && typeof p.raw.data.note === 'string');
+}
+
+class IncompleteSplitGroupError extends Error {}
+
+async function readSplitGroup(settings: AppSettings, parent: string, group: string) {
+  const { userId, apiKey } = settings.zotero;
+  const parts: SplitGroupPart[] = [];
+  let version: string | null = null;
+  let start = 0;
+  while (true) {
+    const res = await smartFetch(
+      ZOTERO_API_BASE + '/users/' + userId + '/items/' + parent + '/children?itemType=note&limit=100&start=' + start,
+      { headers: zoteroHeaders(apiKey), useProxy: true },
+    );
+    if (!res.ok) throw new Error('读取分卷笔记失败，请稍后重新同步');
+    const current = res.headers.get('Last-Modified-Version');
+    if (start && current !== version) throw new Error('分页期间分卷笔记发生变化，请重新同步');
+    version = current;
+    const batch: ZoteroRawItem[] = await res.json();
+    for (const raw of batch) {
+      if (raw.data.deleted || raw.data.parentItem !== parent) continue;
+      const tags = readTags(raw.data).map(t => t.tag);
+      const split = parseSplitTag(tags);
+      if (split?.groupId === group) {
+        parts.push({ raw, part: split.part, total: split.total,
+          isAiNote: tags.includes('ZotInk-AI'), parentItem: parent });
+      }
+    }
+    start += batch.length;
+    if (!hasNextPage(res, start, batch.length)) break;
+  }
+  parts.sort((a, b) => a.part - b.part);
+  if (!hasAllParts(parts)) throw new IncompleteSplitGroupError('分卷笔记缺失或重复，已保留本地内容。请核对 Zotero 端各卷后重试。');
+  return parts;
+}
+
+function hasNextPage(res: Response, received: number, pageSize: number) {
+  const total = res.headers.get('Total-Results');
+  if (total === null) return pageSize === 100;
+  const count = Number(total);
+  if (!Number.isSafeInteger(count) || count < received || (!pageSize && count > received)) {
+    throw new Error('Zotero 分页结果不完整，请重新同步');
+  }
+  return received < count;
+}
+
+function readTags(data: Record<string, unknown>): Array<{tag: string; type?: number}> {
+  return Array.isArray(data.tags) ? data.tags.filter(t => typeof t?.tag === 'string') : [];
+}
+
 /**
  * Full or incremental library sync from Zotero Web API v3.
  * Syncs collections, papers, PDF attachments, native annotations, child notes
@@ -760,7 +798,7 @@ export async function syncZoteroLibrary(
   settings: AppSettings,
   onProgress?: (msg: string) => void,
   forceFull = false,
-): Promise<{ itemCount: number; deletedCount: number; newVersion: number }> {
+): Promise<{ itemCount: number; deletedCount: number; newVersion: number; warnings: string[] }> {
   const { apiKey } = settings.zotero;
   let { userId } = settings.zotero;
   if (!apiKey) {
@@ -774,18 +812,12 @@ export async function syncZoteroLibrary(
     settings.zotero.username = info.username;
   }
 
-  // 0. Best-effort push of offline pending-delete notes before pulling
-  try {
-    await pushPendingDeletedNotes(settings);
-  } catch {
-    // Non-fatal; will retry next sync
-  }
-
   // 1. Sync collections
   onProgress?.('正在同步文献分类目录...');
   const collections: ZoteroCollection[] = [];
   const remoteCollectionKeys = new Set<string>();
   let colStart = 0;
+  let collectionVersion: string | null = null;
   while (true) {
     const res = await smartFetch(
       `${ZOTERO_API_BASE}/users/${userId}/collections?limit=100&start=${colStart}`,
@@ -795,6 +827,9 @@ export async function syncZoteroLibrary(
       },
     );
     if (!res.ok) throw new Error(`同步目录失败（HTTP ${res.status}）`);
+    const version = res.headers.get('Last-Modified-Version');
+    if (colStart && version !== collectionVersion) throw new Error('分页期间目录发生变化，请重新同步');
+    collectionVersion = version;
     const batch = (await res.json()) as Array<{
       key: string;
       version: number;
@@ -809,18 +844,8 @@ export async function syncZoteroLibrary(
         parentCollection: c.data.parentCollection,
       });
     }
-    const total = Number(res.headers.get('Total-Results') || 0);
     colStart += batch.length;
-    if (batch.length === 0 || colStart >= total) break;
-  }
-  await putCollections(collections);
-
-  // Remove collections deleted on Zotero (collections endpoint always returns the live full list)
-  const existingCollections = await getAllCollections();
-  for (const col of existingCollections) {
-    if (!remoteCollectionKeys.has(col.key)) {
-      await deleteCollectionLocal(col.key);
-    }
+    if (!hasNextPage(res, colStart, batch.length)) break;
   }
 
   // 2. Sync items (incremental using `since`)
@@ -848,14 +873,17 @@ export async function syncZoteroLibrary(
     );
     if (!res.ok) throw new Error(`同步文献条目失败（HTTP ${res.status}）`);
 
-    const headerVer = Number(res.headers.get('Last-Modified-Version') || 0);
-    if (headerVer > latestVersion) latestVersion = headerVer;
+    const versionHeader = res.headers.get('Last-Modified-Version');
+    if (!versionHeader?.trim()) throw new Error('无法确认文献库版本，请重新同步');
+    const headerVer = Number(versionHeader);
+    if (start && headerVer !== latestVersion) throw new Error('分页期间文献库发生变化，请重新同步');
+    if (headerVer < since || !Number.isSafeInteger(headerVer)) throw new Error('无法确认文献库版本');
+    latestVersion = headerVer;
 
     const batch = (await res.json()) as ZoteroRawItem[];
     fetchedRaw.push(...batch);
-    const total = Number(res.headers.get('Total-Results') || 0);
     start += batch.length;
-    if (batch.length === 0 || start >= total) break;
+    if (!hasNextPage(res, start, batch.length)) break;
   }
 
   // 3. Fetch remote `/deleted?since=...` during incremental sync
@@ -863,170 +891,32 @@ export async function syncZoteroLibrary(
   const deletedCollectionKeys = new Set<string>();
   if (since > 0) {
     onProgress?.('正在同步 Zotero 远端删除记录...');
-    try {
-      const delRes = await smartFetch(
-        `${ZOTERO_API_BASE}/users/${userId}/deleted?since=${since}`,
-        {
-          headers: zoteroHeaders(apiKey),
-          useProxy: true,
-        },
-      );
-      if (delRes.ok) {
-        const delHeaderVer = Number(delRes.headers.get('Last-Modified-Version') || 0);
-        if (delHeaderVer > latestVersion) latestVersion = delHeaderVer;
-        const delJson = (await delRes.json()) as {
-          collections?: string[];
-          items?: string[];
-        };
-        for (const ck of delJson.collections || []) deletedCollectionKeys.add(ck);
-        for (const ik of delJson.items || []) deletedItemKeys.add(ik);
-      }
-    } catch {
-      // Non-fatal network glitch on /deleted; next sync will still catch up
+    const delRes = await smartFetch(
+      ZOTERO_API_BASE + '/users/' + userId + '/deleted?since=' + since,
+      { headers: zoteroHeaders(apiKey), useProxy: true },
+    );
+    if (!delRes.ok) throw new Error('同步删除记录失败，已保留上次同步版本，请重试');
+    const delJson = await delRes.json();
+    if (!Array.isArray(delJson.collections) || !Array.isArray(delJson.items)) {
+      throw new Error('Zotero 删除记录不完整，请重新同步');
     }
-  }
-
-  for (const ck of deletedCollectionKeys) {
-    await deleteCollectionLocal(ck);
-  }
-
-  // Merge items, annotations, and notes
-  const [existingItems, existingAnns, existingAllNotes] = await Promise.all([
-    getAllItems(),
-    getAllAnnotations(),
-    getAllNotes(),
-  ]);
-
-  const itemMap = new Map<string, ZoteroItem>();
-  for (const it of existingItems) {
-    itemMap.set(it.key, it);
-  }
-
-  const annByZoteroKey = new Map<string, PaperAnnotation>();
-  for (const a of existingAnns) {
-    if (a.zoteroKey) annByZoteroKey.set(a.zoteroKey, a);
-  }
-
-  const remoteLiveKeys = new Set<string>();
-  const fetchedNoteRaws: ZoteroRawItem[] = [];
-
-  for (const raw of fetchedRaw) {
-    const d = raw.data;
-    const isTrashed = d.deleted === true || d.deleted === 1;
-    if (isTrashed) {
-      deletedItemKeys.add(raw.key);
-      continue;
+    // Only advance as far as both feeds have been read.
+    const deletionVersion = Number(delRes.headers.get('Last-Modified-Version') ?? latestVersion);
+    if (!Number.isSafeInteger(deletionVersion) || deletionVersion < since) {
+      throw new Error('Zotero 删除记录版本异常，请重新同步');
     }
-
-    remoteLiveKeys.add(raw.key);
-    const itemType = String(d.itemType || 'document');
-
-    if (itemType === 'annotation') {
-      const parentAttachment = String(d.parentItem || '');
-      if (!parentAttachment) continue;
-
-      const existing = annByZoteroKey.get(raw.key);
-      // Do not overwrite unsynced local modifications
-      if (existing && existing.syncStatus !== 'synced') continue;
-
-      let pos: AnnotationPosition = { pageIndex: 0 };
-      try {
-        if (typeof d.annotationPosition === 'string' && d.annotationPosition) {
-          pos = JSON.parse(d.annotationPosition) as AnnotationPosition;
-        }
-      } catch {
-        pos = { pageIndex: 0 };
-      }
-
-      const annType = String(d.annotationType || 'highlight');
-      const normalizedType: PaperAnnotation['type'] =
-        annType === 'ink' ||
-        annType === 'underline' ||
-        annType === 'note' ||
-        annType === 'text' ||
-        annType === 'image'
-          ? annType
-          : 'highlight';
-
-      const annRecord: PaperAnnotation = {
-        id: existing?.id || `zot_${raw.key}`,
-        zoteroKey: raw.key,
-        zoteroVersion: raw.version,
-        attachmentKey: parentAttachment,
-        type: normalizedType,
-        color: String(d.annotationColor || '#ffd400'),
-        text: typeof d.annotationText === 'string' ? d.annotationText : undefined,
-        comment: typeof d.annotationComment === 'string' ? d.annotationComment : undefined,
-        pageIndex: pos.pageIndex ?? 0,
-        pageLabel: String(d.annotationPageLabel || (pos.pageIndex ?? 0) + 1),
-        position: pos,
-        syncStatus: 'synced',
-        updatedAt: Date.now(),
-      };
-      await putAnnotation(annRecord);
-      annByZoteroKey.set(raw.key, annRecord);
-      continue;
-    }
-
-    if (itemType === 'note') {
-      fetchedNoteRaws.push(raw);
-      continue;
-    }
-
-    const tagsRaw = Array.isArray(d.tags) ? (d.tags as Array<{ tag?: string }>) : [];
-    const creatorsRaw = Array.isArray(d.creators) ? (d.creators as ZoteroCreator[]) : [];
-    const collectionsRaw = Array.isArray(d.collections) ? (d.collections as string[]) : [];
-    const extraStr = typeof d.extra === 'string' ? d.extra : '';
-    const titleTranslation =
-      extractTitleTranslationFromExtra(extraStr) ||
-      (typeof d.shortTitle === 'string' && /[\u4e00-\u9fa5]/.test(d.shortTitle)
-        ? d.shortTitle
-        : undefined);
-
-    itemMap.set(raw.key, {
-      key: raw.key,
-      version: raw.version,
-      itemType,
-      parentItem: typeof d.parentItem === 'string' ? d.parentItem : undefined,
-      title: String(d.title || d.filename || '无标题条目'),
-      titleTranslation,
-      creators: creatorsRaw,
-      date: String(d.date || ''),
-      publicationTitle: String(d.publicationTitle || d.proceedingsTitle || d.bookTitle || ''),
-      journalAbbreviation:
-        typeof d.journalAbbreviation === 'string' ? d.journalAbbreviation : undefined,
-      volume: typeof d.volume === 'string' ? d.volume : undefined,
-      issue: typeof d.issue === 'string' ? d.issue : undefined,
-      pages: typeof d.pages === 'string' ? d.pages : undefined,
-      doi: typeof d.DOI === 'string' ? d.DOI : undefined,
-      url: typeof d.url === 'string' ? d.url : undefined,
-      issn: typeof d.ISSN === 'string' ? d.ISSN : undefined,
-      language: typeof d.language === 'string' ? d.language : undefined,
-      callNumber: typeof d.callNumber === 'string' ? d.callNumber : undefined,
-      extra: extraStr || undefined,
-      abstractNote: String(d.abstractNote || ''),
-      tags: tagsRaw.map((t) => t.tag || '').filter(Boolean),
-      collections: collectionsRaw,
-      filename: typeof d.filename === 'string' ? d.filename : undefined,
-      contentType: typeof d.contentType === 'string' ? d.contentType : undefined,
-      linkMode: typeof d.linkMode === 'string' ? d.linkMode : undefined,
-      dateModified: typeof d.dateModified === 'string' ? d.dateModified : undefined,
-      rawData: d,
-    });
+    latestVersion = Math.min(latestVersion, deletionVersion);
+    for (const ck of delJson.collections) deletedCollectionKeys.add(ck);
+    for (const ik of delJson.items) deletedItemKeys.add(ik);
   }
 
   // Process fetched child notes (supporting reassembly of ZotInk-Split multi-part notes)
-  interface SplitGroupPart {
-    raw: ZoteroRawItem;
-    part: number;
-    total: number;
-    isAiNote: boolean;
-    parentItem: string;
-  }
   const splitGroups = new Map<string, SplitGroupPart[]>();
   const singleNoteRaws: ZoteroRawItem[] = [];
 
-  for (const raw of fetchedNoteRaws) {
+  for (const raw of fetchedRaw) {
+    if (raw.data.deleted) { deletedItemKeys.add(raw.key); continue; }
+    if (raw.data.itemType !== 'note') continue;
     const d = raw.data;
     const parentItem = String(d.parentItem || '');
     if (!parentItem) continue;
@@ -1050,204 +940,358 @@ export async function syncZoteroLibrary(
     }
   }
 
-  for (const raw of singleNoteRaws) {
-    const d = raw.data;
-    const parentItem = String(d.parentItem || '');
-    const existingNotes = await getNotesByParent(parentItem);
-    const matched = existingNotes.find((n) => n.zoteroKey === raw.key);
-    if (!matched || matched.syncStatus === 'synced') {
-      const html = String(d.note || '');
-      const md = htmlToMarkdown(html);
-      const firstLine = md.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || 'Zotero 笔记';
-      const noteTags = Array.isArray(d.tags)
-        ? (d.tags as Array<{ tag?: string }>).map((t) => t.tag || '')
-        : [];
-      const isAiNote = noteTags.includes('ZotInk-AI');
-      await putNote({
+  // Complete all network reads before taking the write lock. Incomplete
+  // groups have their own retry list, independent of the library cursor.
+  const singleKeys = new Set(singleNoteRaws.map(raw => raw.key));
+  const pending = settings.zotero.pendingSplitGroups ?? [];
+  const retryKeys = new Set(pending.map(entry => entry.parent + '::' + entry.group));
+  if (deletedItemKeys.size || retryKeys.size) {
+    for (const note of await getAllNotes()) {
+      if (!note.splitGroupId || !note.zoteroKey) continue;
+      const key = note.parentItemKey + '::' + note.splitGroupId;
+      const keys = [note.zoteroKey, ...(note.continuationKeys ?? []).map(ref => ref.key)];
+      if (singleKeys.has(note.zoteroKey) || keys.every(k => deletedItemKeys.has(k))) retryKeys.delete(key);
+      else if (keys.some(k => deletedItemKeys.has(k))) retryKeys.add(key);
+    }
+  }
+  for (const key of retryKeys) {
+    if (!splitGroups.has(key) && !deletedItemKeys.has(key.split('::')[0])) splitGroups.set(key, []);
+  }
+  const pendingSplitGroups: NonNullable<AppSettings['zotero']['pendingSplitGroups']> = [];
+  const warnings: string[] = [];
+  for (const [key, parts] of splitGroups) {
+    const [parent, group] = key.split('::');
+    parts.sort((a, b) => a.part - b.part);
+    if (hasAllParts(parts)) continue;
+    try {
+      splitGroups.set(key, await readSplitGroup(settings, parent, group));
+    } catch (error) {
+      if (!(error instanceof IncompleteSplitGroupError)) throw error;
+      splitGroups.delete(key);
+      pendingSplitGroups.push({ parent, group });
+      warnings.push('文献 ' + parent + ' 的笔记 ' + group + ' 分卷缺失或重复，已保留本地内容，下次同步将重试');
+    }
+  }
+
+  onProgress?.('正在保存文库、笔记和阅读进度...');
+  const db = await getDb();
+  const tx = db.transaction(['settings', 'items', 'collections', 'annotations', 'notes',
+    'readingProgress', 'textAttachments'], 'readwrite');
+  let deletedCount = 0;
+  const receipt = { userId, username: settings.zotero.username, lastLibraryVersion: latestVersion,
+    lastSyncedAt: Date.now(), pendingSplitGroups };
+  try {
+    const current = await tx.objectStore('settings').get('app') ?? settings;
+    if (current.zotero.apiKey !== apiKey || (current.zotero.userId && current.zotero.userId !== userId) ||
+        current.zotero.lastLibraryVersion !== settings.zotero.lastLibraryVersion ||
+        current.zotero.lastSyncedAt !== settings.zotero.lastSyncedAt) {
+      throw new Error('同步期间配置或文库已变化，请重新同步');
+    }
+    const colStore = tx.objectStore('collections');
+    for (const key of await colStore.getAllKeys()) {
+      if (!remoteCollectionKeys.has(key) || deletedCollectionKeys.has(key)) await colStore.delete(key);
+    }
+    for (const col of collections) if (!deletedCollectionKeys.has(col.key)) await colStore.put(col);
+
+    const noteStore = tx.objectStore('notes');
+    const [existingItems, existingAnns, existingAllNotes] = await Promise.all([
+      tx.objectStore('items').getAll(), tx.objectStore('annotations').getAll(), noteStore.getAll(),
+    ]);
+    const itemMap = new Map<string, ZoteroItem>();
+    for (const it of existingItems) {
+      itemMap.set(it.key, it);
+    }
+
+    const annByZoteroKey = new Map<string, PaperAnnotation>();
+    for (const a of existingAnns) {
+      if (a.zoteroKey) annByZoteroKey.set(a.zoteroKey, a);
+    }
+
+    const remoteLiveKeys = new Set<string>();
+
+    for (const raw of fetchedRaw) {
+      const d = raw.data;
+      const isTrashed = d.deleted === true || d.deleted === 1;
+      if (isTrashed) {
+        deletedItemKeys.add(raw.key);
+        continue;
+      }
+
+      remoteLiveKeys.add(raw.key);
+      const itemType = String(d.itemType || 'document');
+
+      if (itemType === 'annotation') {
+        const parentAttachment = String(d.parentItem || '');
+        if (!parentAttachment) continue;
+
+        const existing = annByZoteroKey.get(raw.key);
+        // Do not overwrite unsynced local modifications
+        if (existing && existing.syncStatus !== 'synced') continue;
+
+        let pos: AnnotationPosition = { pageIndex: 0 };
+        try {
+          if (typeof d.annotationPosition === 'string' && d.annotationPosition) {
+            pos = JSON.parse(d.annotationPosition) as AnnotationPosition;
+          }
+        } catch {
+          pos = { pageIndex: 0 };
+        }
+
+        const annType = String(d.annotationType || 'highlight');
+        const normalizedType: PaperAnnotation['type'] =
+          annType === 'ink' ||
+          annType === 'underline' ||
+          annType === 'note' ||
+          annType === 'text' ||
+          annType === 'image'
+            ? annType
+            : 'highlight';
+
+        const annRecord: PaperAnnotation = {
+          id: existing?.id || `zot_${raw.key}`,
+          zoteroKey: raw.key,
+          zoteroVersion: raw.version,
+          attachmentKey: parentAttachment,
+          type: normalizedType,
+          color: String(d.annotationColor || '#ffd400'),
+          text: typeof d.annotationText === 'string' ? d.annotationText : undefined,
+          comment: typeof d.annotationComment === 'string' ? d.annotationComment : undefined,
+          pageIndex: pos.pageIndex ?? 0,
+          pageLabel: String(d.annotationPageLabel || (pos.pageIndex ?? 0) + 1),
+          position: pos,
+          syncStatus: 'synced',
+          updatedAt: Date.now(),
+        };
+        if (existing && (existing.zoteroVersion ?? 0) > raw.version) continue;
+        await tx.objectStore('annotations').put(annRecord);
+        annByZoteroKey.set(raw.key, annRecord);
+        continue;
+      }
+
+      if (itemType === 'note') continue;
+      const localItem = itemMap.get(raw.key);
+      if (localItem && (localItem.isLocalOnly || localItem.version > raw.version)) continue;
+
+      const tagsRaw = Array.isArray(d.tags) ? (d.tags as Array<{ tag?: string }>) : [];
+      const creatorsRaw = Array.isArray(d.creators) ? (d.creators as ZoteroCreator[]) : [];
+      const collectionsRaw = Array.isArray(d.collections) ? (d.collections as string[]) : [];
+      const extraStr = typeof d.extra === 'string' ? d.extra : '';
+      const titleTranslation =
+        extractTitleTranslationFromExtra(extraStr) ||
+        (typeof d.shortTitle === 'string' && /[\u4e00-\u9fa5]/.test(d.shortTitle)
+          ? d.shortTitle
+          : undefined);
+
+      if (itemType === 'attachment' && itemMap.get(raw.key)?.version !== raw.version) {
+        await tx.objectStore('textAttachments').delete(raw.key);
+      }
+      itemMap.set(raw.key, {
+        key: raw.key,
+        version: raw.version,
+        itemType,
+        parentItem: typeof d.parentItem === 'string' ? d.parentItem : undefined,
+        title: String(d.title || d.filename || '无标题条目'),
+        titleTranslation,
+        creators: creatorsRaw,
+        date: String(d.date || ''),
+        publicationTitle: String(d.publicationTitle || d.proceedingsTitle || d.bookTitle || ''),
+        journalAbbreviation:
+          typeof d.journalAbbreviation === 'string' ? d.journalAbbreviation : undefined,
+        volume: typeof d.volume === 'string' ? d.volume : undefined,
+        issue: typeof d.issue === 'string' ? d.issue : undefined,
+        pages: typeof d.pages === 'string' ? d.pages : undefined,
+        doi: typeof d.DOI === 'string' ? d.DOI : undefined,
+        url: typeof d.url === 'string' ? d.url : undefined,
+        issn: typeof d.ISSN === 'string' ? d.ISSN : undefined,
+        language: typeof d.language === 'string' ? d.language : undefined,
+        callNumber: typeof d.callNumber === 'string' ? d.callNumber : undefined,
+        extra: extraStr || undefined,
+        abstractNote: String(d.abstractNote || ''),
+        tags: tagsRaw.map((t) => t.tag || '').filter(Boolean),
+        collections: collectionsRaw,
+        filename: typeof d.filename === 'string' ? d.filename : undefined,
+        contentType: typeof d.contentType === 'string' ? d.contentType : undefined,
+        linkMode: typeof d.linkMode === 'string' ? d.linkMode : undefined,
+        dateModified: typeof d.dateModified === 'string' ? d.dateModified : undefined,
+        rawData: d,
+      });
+    }
+
+    const notesByParent = new Map<string, PaperNote[]>();
+    for (const existing of existingAllNotes) {
+      const siblings = notesByParent.get(existing.parentItemKey) ?? [];
+      siblings.push(existing);
+      notesByParent.set(existing.parentItemKey, siblings);
+    }
+    const saveDownloadedNote = async (note: PaperNote) => {
+      const current = await noteStore.get(note.id);
+      if (current && (current.syncStatus !== 'synced' ||
+          (current.zoteroVersion ?? 0) > (note.zoteroVersion ?? 0))) return;
+      await noteStore.put({ ...current, ...note });
+    };
+
+    for (const raw of singleNoteRaws) {
+      const d = raw.data;
+      const parentItem = String(d.parentItem || '');
+      const existingNotes = notesByParent.get(parentItem) ?? [];
+      const matched = existingNotes.find((n) => n.zoteroKey === raw.key);
+      if (!matched || matched.syncStatus === 'synced') {
+        const html = String(d.note || '');
+        const md = htmlToMarkdown(html);
+        const firstLine = md.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || 'Zotero 笔记';
+        const noteTags = Array.isArray(d.tags)
+          ? (d.tags as Array<{ tag?: string }>).map((t) => t.tag || '')
+          : [];
+        const isAiNote = noteTags.includes('ZotInk-AI');
+        await saveDownloadedNote({
+          ...(matched || {}),
+          id: matched?.id || `note_${raw.key}`,
+          zoteroKey: raw.key,
+          zoteroVersion: raw.version,
+          continuationKeys: undefined,
+          splitGroupId: undefined,
+          parentItemKey: parentItem,
+          title: firstLine.replace(/^#+\s*/, '').slice(0, 60),
+          markdown: md,
+          html,
+          authorType: matched?.authorType || (isAiNote ? 'ai' : 'user'),
+          syncStatus: 'synced',
+          updatedAt: Date.now(),
+        });
+      }
+    }
+
+    for (const [groupKey, parts] of splitGroups) {
+      const [parentItem, groupId] = groupKey.split('::');
+      const primary = parts[0];
+
+      const existingNotes = notesByParent.get(parentItem) ?? [];
+      const matched = existingNotes.find(
+        (n) => n.splitGroupId === groupId || n.zoteroKey === primary.raw.key,
+      );
+      if (matched && matched.syncStatus !== 'synced') continue;
+
+      // Parts are complete, unique and ordered before any local replacement.
+      const htmlParts = parts.map((p, idx) => {
+        const rawHtml = String(p.raw.data.note || '');
+        return idx === 0 ? rawHtml : stripContinuationHeaderHtml(rawHtml);
+      });
+      const mdParts = parts.map((p, idx) => {
+        const rawHtml = String(p.raw.data.note || '');
+        const cleanHtml = idx === 0 ? rawHtml : stripContinuationHeaderHtml(rawHtml);
+        return stripContinuationHeaderMd(htmlToMarkdown(cleanHtml));
+      });
+
+      const mergedHtml = htmlParts.join('\n');
+      const mergedMd = mdParts.filter(Boolean).join('\n\n');
+      const firstLine = mergedMd.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || 'Zotero 笔记';
+      const continuationKeys: NoteContinuationRef[] = parts.slice(1).map((p) => ({
+        key: p.raw.key,
+        version: p.raw.version,
+      }));
+
+      await saveDownloadedNote({
         ...(matched || {}),
-        id: matched?.id || `note_${raw.key}`,
-        zoteroKey: raw.key,
-        zoteroVersion: raw.version,
-        continuationKeys: undefined,
-        splitGroupId: undefined,
+        id: matched?.id || `note_${primary.raw.key}`,
+        zoteroKey: primary.raw.key,
+        zoteroVersion: primary.raw.version,
+        continuationKeys: continuationKeys.length > 0 ? continuationKeys : undefined,
+        splitGroupId: groupId,
         parentItemKey: parentItem,
         title: firstLine.replace(/^#+\s*/, '').slice(0, 60),
-        markdown: md,
-        html,
-        authorType: matched?.authorType || (isAiNote ? 'ai' : 'user'),
+        markdown: mergedMd,
+        html: mergedHtml,
+        authorType: matched?.authorType || (primary.isAiNote ? 'ai' : 'user'),
         syncStatus: 'synced',
         updatedAt: Date.now(),
       });
     }
-  }
 
-  for (const [groupKey, fetchedParts] of splitGroups.entries()) {
-    const [parentItem, groupId] = groupKey.split('::');
-    let parts = [...fetchedParts];
+    // 4. Apply remote deletions (both `/deleted?since=...` and `forceFull` reconciliation)
 
-    // If incremental sync only returned a subset of a split group, fetch all children of the parent
-    // paper so we always reassemble the complete multi-part note in exact order.
-    const expectedTotal = Math.max(...parts.map((p) => p.total));
-    if (parts.length < expectedTotal) {
-      try {
-        const childRes = await smartFetch(
-          `${ZOTERO_API_BASE}/users/${userId}/items/${parentItem}/children?itemType=note&limit=100`,
-          {
-            headers: zoteroHeaders(apiKey),
-            useProxy: true,
-          },
-        );
-        if (childRes.ok) {
-          const childRaws = (await childRes.json()) as ZoteroRawItem[];
-          const completeParts: SplitGroupPart[] = [];
-          for (const cr of childRaws) {
-            const cTags = Array.isArray(cr.data.tags)
-              ? (cr.data.tags as Array<{ tag?: string }>).map((t) => t.tag || '')
-              : [];
-            const sp = parseSplitTag(cTags);
-            if (sp && sp.groupId === groupId) {
-              completeParts.push({
-                raw: cr,
-                part: sp.part,
-                total: sp.total,
-                isAiNote: cTags.includes('ZotInk-AI'),
-                parentItem,
-              });
-            }
-          }
-          if (completeParts.length > 0) {
-            parts = completeParts;
-          }
+    if (since === 0) {
+      // A reset cursor also fetches the complete item list.
+      for (const it of existingItems) {
+        if (!it.isLocalOnly && !remoteLiveKeys.has(it.key)) {
+          deletedItemKeys.add(it.key);
         }
-      } catch {
-        // Proceed with available parts
+      }
+    }
+    if (forceFull) {
+      for (const a of existingAnns) {
+        if (a.zoteroKey && a.syncStatus === 'synced' && !remoteLiveKeys.has(a.zoteroKey)) {
+          deletedItemKeys.add(a.zoteroKey);
+        }
+      }
+      for (const n of existingAllNotes) {
+        if (n.zoteroKey && n.syncStatus === 'synced' && !remoteLiveKeys.has(n.zoteroKey)) {
+          deletedItemKeys.add(n.zoteroKey);
+        }
       }
     }
 
-    parts.sort((a, b) => a.part - b.part);
-    const primary = parts.find((p) => p.part === 1) || parts[0];
-    if (!primary) continue;
+    if (deletedItemKeys.size > 0) {
+      for (const delKey of deletedItemKeys) {
+        const existingIt = itemMap.get(delKey);
+        if (existingIt && !existingIt.isLocalOnly) {
+          itemMap.delete(delKey);
+          await tx.objectStore('items').delete(delKey);
+          await tx.objectStore('textAttachments').delete(delKey);
+          deletedCount++;
+        }
 
-    const existingNotes = await getNotesByParent(parentItem);
-    const matched = existingNotes.find(
-      (n) => n.splitGroupId === groupId || n.zoteroKey === primary.raw.key,
-    );
-    if (matched && matched.syncStatus !== 'synced') continue;
+        const existingAnn = annByZoteroKey.get(delKey);
+        if (existingAnn && existingAnn.syncStatus === 'synced') {
+          await tx.objectStore('annotations').delete(existingAnn.id);
+          deletedCount++;
+        }
+      }
 
-    // Only reassemble when we have part 1 (in incremental sync if only part 2 changed, merge safely if all present)
-    const htmlParts = parts.map((p, idx) => {
-      const rawHtml = String(p.raw.data.note || '');
-      return idx === 0 ? rawHtml : stripContinuationHeaderHtml(rawHtml);
-    });
-    const mdParts = parts.map((p, idx) => {
-      const rawHtml = String(p.raw.data.note || '');
-      const cleanHtml = idx === 0 ? rawHtml : stripContinuationHeaderHtml(rawHtml);
-      return stripContinuationHeaderMd(htmlToMarkdown(cleanHtml));
-    });
+      for (const note of existingAllNotes) {
+        if (pendingSplitGroups.some(p => p.parent === note.parentItemKey && p.group === note.splitGroupId)) continue;
+        if (note.zoteroKey && deletedItemKeys.has(note.zoteroKey) && note.syncStatus === 'synced') {
+          await noteStore.delete(note.id);
+          deletedCount++;
+        }
+      }
+    }
 
-    const mergedHtml = htmlParts.join('\n');
-    const mergedMd = mdParts.filter(Boolean).join('\n\n');
-    const firstLine = mergedMd.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || 'Zotero 笔记';
-    const continuationKeys: NoteContinuationRef[] = parts.slice(1).map((p) => ({
-      key: p.raw.key,
-      version: p.raw.version,
-    }));
+    // Link PDF attachments back onto parent items for fast library rendering
+    const allItemsList = Array.from(itemMap.values());
+    for (const it of allItemsList) {
+      it.pdfAttachmentKey = undefined;
+    }
+    for (const it of allItemsList) {
+      if (
+        it.itemType === 'attachment' &&
+        it.parentItem &&
+        (it.contentType === 'application/pdf' || it.filename?.toLowerCase().endsWith('.pdf'))
+      ) {
+        const parent = itemMap.get(it.parentItem);
+        if (parent && !parent.pdfAttachmentKey) {
+          parent.pdfAttachmentKey = it.key;
+        }
+      }
+    }
 
-    await putNote({
-      ...(matched || {}),
-      id: matched?.id || `note_${primary.raw.key}`,
-      zoteroKey: primary.raw.key,
-      zoteroVersion: primary.raw.version,
-      continuationKeys: continuationKeys.length > 0 ? continuationKeys : undefined,
-      splitGroupId: groupId,
-      parentItemKey: parentItem,
-      title: firstLine.replace(/^#+\s*/, '').slice(0, 60),
-      markdown: mergedMd,
-      html: mergedHtml,
-      authorType: matched?.authorType || (primary.isAiNote ? 'ai' : 'user'),
-      syncStatus: 'synced',
-      updatedAt: Date.now(),
-    });
+    for (const item of allItemsList) await tx.objectStore('items').put(item);
+    const progress = tx.objectStore('readingProgress');
+    const { changes } = mergeReadingProgress(allItemsList, await tx.objectStore('annotations').getAll(),
+      await progress.getAll());
+    for (const record of changes) await progress.put(record);
+    await tx.objectStore('settings').put({ ...current, zotero: { ...current.zotero, ...receipt } }, 'app');
+    await tx.done;
+  } catch (error) {
+    try { tx.abort(); } catch { /* already aborted by IndexedDB */ }
+    await tx.done.catch(() => {});
+    throw error;
   }
-
-  // 4. Apply remote deletions (both `/deleted?since=...` and `forceFull` reconciliation)
-  let deletedCount = 0;
-
-  if (forceFull) {
-    // Reconcile items removed on Zotero
-    for (const it of existingItems) {
-      if (!it.isLocalOnly && !remoteLiveKeys.has(it.key)) {
-        deletedItemKeys.add(it.key);
-      }
-    }
-    for (const a of existingAnns) {
-      if (a.zoteroKey && a.syncStatus === 'synced' && !remoteLiveKeys.has(a.zoteroKey)) {
-        deletedItemKeys.add(a.zoteroKey);
-      }
-    }
-    for (const n of existingAllNotes) {
-      if (n.zoteroKey && n.syncStatus === 'synced' && !remoteLiveKeys.has(n.zoteroKey)) {
-        deletedItemKeys.add(n.zoteroKey);
-      }
-    }
-  }
-
-  if (deletedItemKeys.size > 0) {
-    for (const delKey of deletedItemKeys) {
-      const existingIt = itemMap.get(delKey);
-      if (existingIt && !existingIt.isLocalOnly) {
-        itemMap.delete(delKey);
-        await deleteItemLocal(delKey);
-        await deleteTextAttachmentCache(delKey);
-        deletedCount++;
-      }
-
-      const existingAnn = annByZoteroKey.get(delKey);
-      if (existingAnn && existingAnn.syncStatus === 'synced') {
-        await deleteAnnotationLocal(existingAnn.id);
-        deletedCount++;
-      }
-    }
-
-    const latestNotes = await getAllNotes();
-    for (const note of latestNotes) {
-      if (note.zoteroKey && deletedItemKeys.has(note.zoteroKey) && note.syncStatus === 'synced') {
-        await deleteNoteLocal(note.id);
-        deletedCount++;
-      }
-    }
-  }
-
-  // Link PDF attachments back onto parent items for fast library rendering
-  const allItemsList = Array.from(itemMap.values());
-  for (const it of allItemsList) {
-    it.pdfAttachmentKey = undefined;
-  }
-  for (const it of allItemsList) {
-    if (
-      it.itemType === 'attachment' &&
-      it.parentItem &&
-      (it.contentType === 'application/pdf' || it.filename?.toLowerCase().endsWith('.pdf'))
-    ) {
-      const parent = itemMap.get(it.parentItem);
-      if (parent && !parent.pdfAttachmentKey) {
-        parent.pdfAttachmentKey = it.key;
-      }
-    }
-  }
-
-  await putItems(allItemsList);
-
-  // 5. Reconcile reading progress from Zotero Extra, Tags, and Synced PDF Annotations
-  onProgress?.('正在同步阅读进度...');
-  await reconcileReadingProgressFromZotero(allItemsList);
-
-  settings.zotero.lastLibraryVersion = latestVersion;
-  settings.zotero.lastSyncedAt = Date.now();
-  await saveSettings(settings);
-
-  onProgress?.(deletedCount > 0 ? `同步完成（已清理 ${deletedCount} 条远端删除项）` : '同步完成');
-  return { itemCount: fetchedRaw.length, deletedCount, newVersion: latestVersion };
+  Object.assign(settings.zotero, receipt);
+  // Remote mutations run only after a successful pull. They cannot be rolled
+  // back by aborting an IndexedDB transaction.
+  await pushPendingDeletedNotes(settings);
+  onProgress?.(warnings[0] || '同步完成');
+  return { itemCount: fetchedRaw.length, deletedCount, newVersion: latestVersion, warnings };
 }
 
 /**
@@ -1304,6 +1348,11 @@ export async function pushPendingAnnotations(
   for (const ann of pending) {
     try {
       if (ann.syncStatus === 'pending_delete') {
+        if (ann.deleteUserId !== userId) {
+          await putAnnotation({ ...ann, syncStatus: 'synced', deleteUserId: undefined });
+          errors.push('批注删除任务无法确认所属账号，已暂停，请重新核对');
+          continue;
+        }
         if (ann.zoteroKey) {
           const delRes = await smartFetch(
             `${ZOTERO_API_BASE}/users/${userId}/items/${ann.zoteroKey}`,
@@ -1433,14 +1482,19 @@ async function fetchRemoteItemRaw(
   itemKey: string,
 ): Promise<ZoteroRawItem | null> {
   const { apiKey, userId } = settings.zotero;
-  if (!apiKey || !userId) return null;
+  if (!apiKey || !userId) throw new Error('请先配置 Zotero 账号');
   const res = await smartFetch(`${ZOTERO_API_BASE}/users/${userId}/items/${itemKey}`, {
     method: 'GET',
     headers: zoteroHeaders(apiKey),
     useProxy: true,
   });
-  if (!res.ok) return null;
-  return (await res.json()) as ZoteroRawItem;
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error('读取 Zotero 条目失败（HTTP ' + res.status + '）');
+  const raw = (await res.json()) as ZoteroRawItem;
+  if (raw?.key !== itemKey || !Number.isSafeInteger(raw.version) || !raw.data) {
+    throw new Error('Zotero 返回的条目不完整，请重新同步');
+  }
+  return raw;
 }
 
 export async function fetchRemoteNoteFromZotero(
@@ -1452,19 +1506,33 @@ export async function fetchRemoteNoteFromZotero(
   html: string;
   markdown: string;
   title: string;
+  groupId?: string;
+  continuations?: NoteContinuationRef[];
   dateModified?: string;
 }> {
   const raw = await fetchRemoteItemRaw(settings, zoteroKey);
   if (!raw) {
     throw new Error('无法获取 Zotero 远端笔记内容，可能已被远端删除');
   }
-  const html = String(raw.data.note || '');
+  const split = parseSplitTag(readTags(raw.data).map(t => t.tag));
+  const parts = split ? await readSplitGroup(settings, String(raw.data.parentItem), split.groupId) : [];
+  if (split && (parts[0].raw.key !== raw.key || parts[0].raw.version !== raw.version)) {
+    throw new Error('远端分卷发生变化，请重新同步');
+  }
+  if (raw.data.itemType !== 'note' || typeof raw.data.note !== 'string' || raw.data.deleted) {
+    throw new Error('远端笔记已删除或内容不完整，请核对后重试');
+  }
+  const html = split
+    ? parts.map(p => stripContinuationHeaderHtml(String(p.raw.data.note))).join('\n')
+    : raw.data.note;
   const markdown = htmlToMarkdown(html);
   const firstLine =
     markdown.split('\n').find((l) => l.trim() && !l.trim().startsWith('![')) || 'Zotero 笔记';
   return {
     key: raw.key,
     version: raw.version,
+    groupId: split?.groupId,
+    continuations: parts.slice(1).map(p => ({ key: p.raw.key, version: p.raw.version })),
     html,
     markdown,
     title: firstLine.replace(/^#+\s*/, '').slice(0, 60),
@@ -1472,44 +1540,39 @@ export async function fetchRemoteNoteFromZotero(
   };
 }
 
-/**
- * Deletes any item on Zotero (note, attachment, etc.) with automatic 412 version retry.
- */
+export class DeleteConflictError extends Error {
+  constructor() {
+    super('远端版本或操作对象已变化，已停止后续删除。请核对内容后重新确认。');
+  }
+}
+
+type ConfirmDelete = (key: string) => boolean;
+
+async function checkedDeleteVersion(settings: AppSettings, key: string, version?: number, confirm?: ConfirmDelete) {
+  const remote = await fetchRemoteItemRaw(settings, key);
+  if (!remote) return null;
+  if (remote.version !== version && !confirm?.(key)) throw new DeleteConflictError();
+  return remote.version;
+}
+
 export async function deleteZoteroItem(
   settings: AppSettings,
   itemKey: string,
   version?: number,
-): Promise<void> {
+): Promise<boolean> {
   const { apiKey, userId } = settings.zotero;
-  if (!apiKey || !userId) {
-    throw new Error('请先配置 Zotero 账号');
+  if (!apiKey || !userId) throw new Error('请先配置 Zotero 账号');
+  if (version === undefined) throw new DeleteConflictError();
+  const res = await smartFetch(ZOTERO_API_BASE + '/users/' + userId + '/items/' + itemKey, {
+    method: 'DELETE',
+    headers: zoteroHeaders(apiKey, { 'If-Unmodified-Since-Version': String(version) }),
+    useProxy: true,
+  });
+  if (res.status === 412) throw new DeleteConflictError();
+  if (!res.ok && res.status !== 404) {
+    throw new Error('删除 Zotero 条目失败（HTTP ' + res.status + '）');
   }
-
-  let ver = version;
-  if (ver === undefined) {
-    const remote = await fetchRemoteItemRaw(settings, itemKey);
-    if (!remote) return; // Already gone
-    ver = remote.version;
-  }
-
-  const doDelete = (v: number) =>
-    smartFetch(`${ZOTERO_API_BASE}/users/${userId}/items/${itemKey}`, {
-      method: 'DELETE',
-      headers: zoteroHeaders(apiKey, {
-        'If-Unmodified-Since-Version': String(v),
-      }),
-      useProxy: true,
-    });
-
-  let res = await doDelete(ver);
-  if (res.status === 412) {
-    const remote = await fetchRemoteItemRaw(settings, itemKey);
-    if (!remote) return;
-    res = await doDelete(remote.version);
-  }
-  if (!res.ok && res.status !== 404 && res.status !== 204) {
-    throw new Error(`删除 Zotero 条目 ${itemKey} 失败（HTTP ${res.status}）`);
-  }
+  return res.ok;
 }
 
 /**
@@ -1519,20 +1582,45 @@ export async function deleteZoteroItem(
 export async function deleteNoteFromZotero(
   settings: AppSettings,
   note: PaperNote,
-  options?: { deleteLinkedAttachment?: boolean },
+  options?: { deleteLinkedAttachment?: boolean; confirmChanged?: ConfirmDelete },
 ): Promise<void> {
-  if (note.zoteroKey) {
-    await deleteZoteroItem(settings, note.zoteroKey, note.zoteroVersion);
+  if (!settings.zotero.apiKey || !settings.zotero.userId) throw new Error('请先配置 Zotero 账号');
+  // Preflight everything before asking once. A later 412 must stop the
+  // operation before the attachment (the independent copy) is touched.
+  const targets: NoteContinuationRef[] = [];
+  const changed: string[] = [];
+  const collect = (key: string) => { changed.push(key); return true; };
+  for (const part of [...(note.continuationKeys ?? []),
+    ...(note.zoteroKey ? [{ key: note.zoteroKey, version: note.zoteroVersion }] : [])]) {
+    const version = await checkedDeleteVersion(settings, part.key, part.version, collect);
+    if (version !== null) targets.push({ key: part.key, version });
   }
-  if (note.continuationKeys && note.continuationKeys.length > 0) {
-    for (const part of note.continuationKeys) {
-      await deleteZoteroItem(settings, part.key, part.version);
+  const linked = options?.deleteLinkedAttachment ? note.attachmentKey : undefined;
+  const linkedVersion = linked ? await checkedDeleteVersion(settings, linked, note.attachmentVersion, collect) : null;
+  if (changed.length && !options?.confirmChanged?.(changed.join('、'))) throw new DeleteConflictError();
+
+  if (note.syncStatus === 'pending_delete') {
+    const db = await getDb();
+    const current = await db.get('notes', note.id);
+    const active = await db.get('settings', 'app');
+    if (current?.syncStatus !== 'pending_delete' || current.updatedAt !== note.updatedAt ||
+        current.deleteUserId !== settings.zotero.userId || active?.zotero.userId !== settings.zotero.userId ||
+        active.zotero.apiKey !== settings.zotero.apiKey ||
+        (linked && (active.webdav.url !== settings.webdav.url || active.webdav.username !== settings.webdav.username))) {
+      throw new DeleteConflictError();
     }
   }
-  if (options?.deleteLinkedAttachment && note.attachmentKey) {
-    await deleteMarkdownAttachmentInZotero(settings, note.attachmentKey, note.attachmentVersion);
+  for (const target of targets) await deleteZoteroItem(settings, target.key, target.version);
+  if (linked) await deleteCheckedAttachment(settings, linked, linkedVersion);
+  const tx = (await getDb()).transaction(['notes', 'settings'], 'readwrite');
+  const current = await tx.objectStore('notes').get(note.id);
+  const active = await tx.objectStore('settings').get('app');
+  if (current && (current.updatedAt !== note.updatedAt || current.markdown !== note.markdown ||
+      (active && active.zotero.userId !== settings.zotero.userId))) {
+    throw new DeleteConflictError();
   }
-  await deleteNoteLocal(note.id);
+  await tx.objectStore('notes').delete(note.id);
+  await tx.done;
 }
 
 /**
@@ -1545,17 +1633,25 @@ export async function pushPendingDeletedNotes(settings: AppSettings): Promise<nu
   let count = 0;
   for (const n of pending) {
     try {
-      await deleteNoteFromZotero(settings, n);
+      if (n.deleteUserId !== settings.zotero.userId || (n.deleteLinkedAttachment && n.attachmentKey &&
+          (n.deleteWebDav?.url !== settings.webdav.url || n.deleteWebDav.username !== settings.webdav.username))) {
+        throw new DeleteConflictError();
+      }
+      await deleteNoteFromZotero(settings, n, { deleteLinkedAttachment: n.deleteLinkedAttachment });
       count++;
-    } catch {
-      // Retry on next sync
+    } catch (error) {
+      if (error instanceof DeleteConflictError) {
+        await updateStoredNote(n.id, current =>
+          current?.syncStatus === 'pending_delete' && current.updatedAt === n.updatedAt
+            ? { ...cancelPendingDelete(current), updatedAt: Date.now() } : undefined);
+      }
+      // Network failures remain queued for the next sync.
     }
   }
   return count;
 }
 
 export interface SyncNoteOptions {
-  forceOverwrite?: boolean;
   remoteVersion?: number;
   saveAsNew?: boolean;
 }
@@ -1588,6 +1684,7 @@ export async function syncNoteToZotero(
   }
 
   // 1. Compress embedded base64 screenshots if rendered HTML exceeds safe limit (keeps local markdown untouched!)
+  const before = await (await getDb()).get('notes', note.id);
   let syncMarkdown = note.markdown;
   let compressedImages = 0;
   const initialHtml = markdownToZoteroHtml(syncMarkdown);
@@ -1640,105 +1737,71 @@ export async function syncNoteToZotero(
     return okItem;
   };
 
-  const patchChildNote = async (
-    key: string,
-    version: number,
-    html: string,
-    tags: Array<{ tag: string }>,
-    allowConflictThrow: boolean,
-  ): Promise<number> => {
-    const sendPatch = (v: number) =>
-      smartFetch(`${ZOTERO_API_BASE}/users/${userId}/items/${key}`, {
-        method: 'PATCH',
-        headers: zoteroHeaders(apiKey, {
-          'Content-Type': 'application/json',
-          'If-Unmodified-Since-Version': String(v),
-        }),
-        body: JSON.stringify({ note: html, tags }),
-        useProxy: true,
-      });
-
-    let res = await sendPatch(version);
-    if (res.status === 412) {
-      if (allowConflictThrow && !options?.forceOverwrite) {
-        const remote = await fetchRemoteNoteFromZotero(settings, key);
-        throw new NoteConflictError({
-          note,
-          remoteKey: remote.key,
-          remoteVersion: remote.version,
-          remoteHtml: remote.html,
-          remoteMarkdown: remote.markdown,
-          remoteTitle: remote.title,
-          remoteDateModified: remote.dateModified,
-        });
-      }
-      const remote = await fetchRemoteItemRaw(settings, key);
-      if (!remote) {
-        throw new Error('远端笔记已不存在（可能已在电脑端删除）');
-      }
-      res = await sendPatch(remote.version);
-    }
-
-    if (!res.ok) {
-      throw new Error(`更新 Zotero 笔记失败（HTTP ${res.status}）`);
-    }
-    return Number(res.headers.get('Last-Modified-Version') || version + 1);
-  };
-
   const useExistingPrimary = Boolean(note.zoteroKey && !options?.saveAsNew);
+  const prevContinuations = useExistingPrimary ? note.continuationKeys || [] : [];
   let primaryKey = note.zoteroKey;
   let primaryVersion = options?.remoteVersion ?? note.zoteroVersion ?? 0;
+  const conflict = async (): Promise<never> => {
+    const remote = await fetchRemoteNoteFromZotero(settings, note.zoteroKey!);
+    const latest = await (await getDb()).get('notes', note.id);
+    throw new NoteConflictError({
+      note: latest ?? note, remoteKey: remote.key, remoteVersion: remote.version,
+      remoteHtml: remote.html, remoteMarkdown: remote.markdown, remoteTitle: remote.title,
+      remoteDateModified: remote.dateModified, remoteGroupId: remote.groupId,
+      remoteContinuations: remote.continuations,
+    });
+  };
+
+  // Preflight every affected part, including surplus parts, before modifying
+  // the first one. Keep user tags and their automatic/manual type.
+  const originalTags = new Map<string, ReturnType<typeof readTags>>();
+  if (useExistingPrimary && (isSplit || note.splitGroupId || prevContinuations.length)) {
+    for (const part of [{ key: primaryKey!, version: primaryVersion }, ...prevContinuations]) {
+      const remote = await fetchRemoteItemRaw(settings, part.key);
+      if (!remote || remote.version !== part.version) return conflict();
+      originalTags.set(part.key, readTags(remote.data).filter(t => !SPLIT_TAG_REGEX.test(t.tag)));
+    }
+  }
+
+  const patchChildNote = async (key: string, version: number, index: number) => {
+    const tags = originalTags.get(key);
+    if (tags) {
+      for (const tag of buildPartTags(index)) {
+        if (!tags.some(t => t.tag === tag.tag)) tags.push(tag);
+      }
+    }
+    const res = await smartFetch(ZOTERO_API_BASE + '/users/' + userId + '/items/' + key, {
+      method: 'PATCH',
+      headers: zoteroHeaders(apiKey, {
+        'Content-Type': 'application/json',
+        'If-Unmodified-Since-Version': String(version),
+      }),
+      body: JSON.stringify({ note: chunks[index].html, tags }),
+      useProxy: true,
+    });
+    if (res.status === 412) return conflict();
+    if (!res.ok) throw new Error('更新 Zotero 笔记失败（HTTP ' + res.status + '）');
+    return Number(res.headers.get('Last-Modified-Version') || version + 1);
+  };
 
   if (!useExistingPrimary) {
     const ok = await createChildNote(chunks[0].html, buildPartTags(0));
     primaryKey = ok.key;
     primaryVersion = ok.version;
   } else {
-    primaryVersion = await patchChildNote(
-      primaryKey!,
-      primaryVersion,
-      chunks[0].html,
-      buildPartTags(0),
-      true,
-    );
+    primaryVersion = await patchChildNote(primaryKey!, primaryVersion, 0);
   }
 
-  // Sync continuation parts 2..N
-  const prevContinuations = useExistingPrimary ? note.continuationKeys || [] : [];
   const nextContinuations: NoteContinuationRef[] = [];
-
   for (let i = 1; i < chunks.length; i++) {
-    const existingPart = prevContinuations[i - 1];
-    if (existingPart) {
-      try {
-        const nextVer = await patchChildNote(
-          existingPart.key,
-          existingPart.version,
-          chunks[i].html,
-          buildPartTags(i),
-          false,
-        );
-        nextContinuations.push({ key: existingPart.key, version: nextVer });
-      } catch {
-        // Fallback: recreate continuation part if deleted remotely
-        const ok = await createChildNote(chunks[i].html, buildPartTags(i));
-        nextContinuations.push({ key: ok.key, version: ok.version });
-      }
-    } else {
-      const ok = await createChildNote(chunks[i].html, buildPartTags(i));
-      nextContinuations.push({ key: ok.key, version: ok.version });
-    }
+    const part = prevContinuations[i - 1];
+    const result = part
+      ? { key: part.key, version: await patchChildNote(part.key, part.version, i) }
+      : await createChildNote(chunks[i].html, buildPartTags(i));
+    nextContinuations.push({ key: result.key, version: result.version });
   }
-
-  // Clean up surplus old continuation parts if the note shrank
-  if (prevContinuations.length > nextContinuations.length) {
-    for (let i = nextContinuations.length; i < prevContinuations.length; i++) {
-      try {
-        await deleteZoteroItem(settings, prevContinuations[i].key, prevContinuations[i].version);
-      } catch {
-        // Best-effort cleanup
-      }
-    }
+  for (const part of prevContinuations.slice(nextContinuations.length)) {
+    await deleteZoteroItem(settings, part.key, part.version);
   }
 
   const saved: PaperNote = {
@@ -1752,9 +1815,14 @@ export async function syncNoteToZotero(
     syncStatus: 'synced',
     updatedAt: Date.now(),
   };
-  await putNote(saved);
+  const latest = await updateStoredNote(saved.id, current => {
+    if (options?.saveAsNew || (!current && !before)) return saved;
+    if (!current) return undefined;
+    return mergeNoteReceipt(current, note, saved);
+  });
+  if (!latest || latest.syncStatus === 'pending_delete') throw new Error('本地笔记已删除，请核对已上传的版本');
   return {
-    note: saved,
+    note: latest,
     splitCount: chunks.length,
     compressedImages,
   };
@@ -1776,7 +1844,7 @@ function normalizeMdFilename(rawName: string): string {
  */
 export async function updateMarkdownAttachmentInZotero(
   settings: AppSettings,
-  attachment: { key: string; version?: number; parentItem?: string },
+  attachment: { key: string; version?: number; parentItem?: string; originalContent?: string; note?: PaperNote },
   newFilename: string,
   markdown: string,
 ): Promise<{ attachmentKey: string; attachmentVersion: number; filename: string }> {
@@ -1791,66 +1859,76 @@ export async function updateMarkdownAttachmentInZotero(
   const filename = normalizeMdFilename(newFilename);
   const bytes = new TextEncoder().encode(markdown);
 
-  // 1. Overwrite zipped file + .prop on WebDAV
-  const { md5, mtime } = await uploadAttachmentToWebDav(
-    settings.webdav,
-    attachment.key,
-    filename,
-    bytes,
-  );
-
-  // 2. PATCH Zotero attachment metadata (title, filename, md5, mtime) with 412 retry
-  let version = attachment.version;
-  if (version === undefined) {
-    const remote = await fetchRemoteItemRaw(settings, attachment.key);
-    version = remote?.version ?? 0;
+  const remote = await fetchRemoteItemRaw(settings, attachment.key);
+  if (!remote || remote.data.itemType !== 'attachment' || remote.data.deleted ||
+      (attachment.parentItem && remote.data.parentItem !== attachment.parentItem)) {
+    await deleteTextAttachmentCache(attachment.key);
+    throw new Error('附件已变化或被删除，未覆盖 WebDAV 文件，请同步后重新打开');
   }
-
-  const sendPatch = (v: number) =>
-    smartFetch(`${ZOTERO_API_BASE}/users/${userId}/items/${attachment.key}`, {
-      method: 'PATCH',
-      headers: zoteroHeaders(apiKey, {
-        'Content-Type': 'application/json',
-        'If-Unmodified-Since-Version': String(v),
-      }),
-      body: JSON.stringify({
-        title: filename,
-        filename,
-        md5,
-        mtime,
-      }),
-      useProxy: true,
+  const cached = await getCachedTextAttachment(attachment.key);
+  const originalContent = attachment.originalContent ??
+    (cached?.version === remote.version ? cached.content : undefined);
+  const review = async (): Promise<never> => {
+    await deleteTextAttachmentCache(attachment.key);
+    if (!attachment.note) throw new Error('附件已变化，未覆盖 WebDAV 文件，请同步后重新打开');
+    const file = await downloadTextAttachmentFromWebDav(settings.webdav, attachment.key);
+    const attachmentFilename = String(remote.data.filename || file.filename);
+    throw new NoteConflictError({
+      note: attachment.note, remoteKey: attachment.key, remoteVersion: remote.version, attachmentFilename,
+      remoteMarkdown: file.content, remoteTitle: attachmentFilename.replace(/\.md$/i, ''), remoteHtml: '',
     });
-
-  let patchRes = await sendPatch(version);
-  if (patchRes.status === 412) {
-    const remote = await fetchRemoteItemRaw(settings, attachment.key);
-    if (remote) {
-      version = remote.version;
-      patchRes = await sendPatch(version);
+  };
+  if (remote.version !== attachment.version ||
+      (attachment.note?.attachmentNeedsReview && attachment.originalContent === undefined) ||
+      (originalContent === undefined && !remote.data.md5)) return review();
+  let nextVer = remote.version;
+  let metadata: Record<string, unknown> = {};
+  try {
+    await uploadAttachmentToWebDav(settings.webdav, attachment.key, filename, bytes, {
+      originalContent,
+      originalHash: typeof remote.data.md5 === 'string' ? remote.data.md5 : undefined,
+      async commit(md5, mtime) {
+        metadata = { title: filename, filename, md5, mtime };
+        const res = await smartFetch(ZOTERO_API_BASE + '/users/' + userId + '/items/' + attachment.key, {
+          method: 'PATCH',
+          headers: zoteroHeaders(apiKey, {
+            'Content-Type': 'application/json',
+            'If-Unmodified-Since-Version': String(remote.version),
+          }),
+          body: JSON.stringify(metadata),
+          useProxy: true,
+        });
+        if (!res.ok) throw new Error('更新 Zotero 附件失败，已回滚 WebDAV 文件（HTTP ' + res.status + '）');
+        nextVer = Number(res.headers.get('Last-Modified-Version') || remote.version + 1);
+      },
+    });
+  } catch (error) {
+    await deleteTextAttachmentCache(attachment.key);
+    throw error;
+  }
+  const tx = (await getDb()).transaction(['items', 'textAttachments', 'notes', 'settings'], 'readwrite');
+  const active = await tx.objectStore('settings').get('app');
+  if (active && active.zotero.userId !== userId) throw new Error('账号已变化，附件已上传，请切回原账号同步');
+  const item = await tx.objectStore('items').get(attachment.key);
+  if (item && item.version > nextVer) throw new Error('保存后远端附件再次发生变化，请重新同步');
+  if (item) await tx.objectStore('items').put({
+    ...item, rawData: { ...remote.data, ...metadata, version: nextVer },
+    version: nextVer, title: filename, filename, dateModified: new Date().toISOString(),
+  });
+  await tx.objectStore('textAttachments').put({
+    attachmentKey: attachment.key, filename, content: markdown, version: nextVer, updatedAt: Date.now(),
+  });
+  const notes = tx.objectStore('notes');
+  if (attachment.parentItem) {
+    for (const note of await notes.index('by-parent').getAll(attachment.parentItem)) {
+      if (note.attachmentKey !== attachment.key || note.syncStatus === 'pending_delete') continue;
+      await notes.put({
+        ...note, attachmentVersion: nextVer, attachmentFilename: filename,
+        attachmentNeedsReview: note.id !== attachment.note?.id && note.markdown !== markdown,
+      });
     }
   }
-  if (!patchRes.ok) {
-    throw new Error(`更新 Zotero .md 附件元数据失败（HTTP ${patchRes.status}）`);
-  }
-
-  const nextVer = Number(patchRes.headers.get('Last-Modified-Version') || version + 1);
-
-  // 3. Sync local IndexedDB cache & item metadata immediately
-  await saveCachedTextAttachment(attachment.key, filename, markdown);
-  const allItems = await getAllItems();
-  const existingItem = allItems.find((it) => it.key === attachment.key);
-  if (existingItem) {
-    await putItems([
-      {
-        ...existingItem,
-        version: nextVer,
-        title: filename,
-        filename,
-        dateModified: new Date().toISOString(),
-      },
-    ]);
-  }
+  await tx.done;
 
   return { attachmentKey: attachment.key, attachmentVersion: nextVer, filename };
 }
@@ -1862,10 +1940,19 @@ export async function deleteMarkdownAttachmentInZotero(
   settings: AppSettings,
   attachmentKey: string,
   version?: number,
+  confirmChanged?: ConfirmDelete,
 ): Promise<void> {
-  await deleteZoteroItem(settings, attachmentKey, version);
-  if (settings.webdav.enabled && settings.webdav.url) {
-    await deleteAttachmentFromWebDav(settings.webdav, attachmentKey);
+  const checked = await checkedDeleteVersion(settings, attachmentKey, version, confirmChanged);
+  await deleteCheckedAttachment(settings, attachmentKey, checked);
+}
+
+async function deleteCheckedAttachment(settings: AppSettings, attachmentKey: string, checked: number | null) {
+  // A 404 cannot establish that files with the same key belong to this item.
+  if (checked !== null) {
+    const removed = await deleteZoteroItem(settings, attachmentKey, checked);
+    if (removed && settings.webdav.enabled && settings.webdav.url) {
+      await deleteAttachmentFromWebDav(settings.webdav, attachmentKey);
+    }
   }
   await deleteItemLocal(attachmentKey);
   await deleteTextAttachmentCache(attachmentKey);
@@ -1881,12 +1968,12 @@ export async function uploadMarkdownNoteAsAttachment(
   parentItemKey: string,
   title: string,
   markdown: string,
-  existingAttachment?: { key: string; version?: number },
+  existingAttachment?: { key: string; version?: number; note?: PaperNote; originalContent?: string },
 ): Promise<{ attachmentKey: string; attachmentVersion: number; filename: string; updatedInPlace: boolean }> {
   if (existingAttachment?.key) {
     const res = await updateMarkdownAttachmentInZotero(
       settings,
-      { key: existingAttachment.key, version: existingAttachment.version, parentItem: parentItemKey },
+      { ...existingAttachment, parentItem: parentItemKey },
       title,
       markdown,
     );
@@ -1938,7 +2025,19 @@ export async function uploadMarkdownNoteAsAttachment(
   }
 
   // 2. Upload zipped file + .prop to WebDAV
-  const { md5, mtime } = await uploadAttachmentToWebDav(settings.webdav, okItem.key, filename, bytes);
+  let uploaded;
+  try {
+    uploaded = await uploadAttachmentToWebDav(settings.webdav, okItem.key, filename, bytes);
+  } catch (error) {
+    // Remove only the exact empty record just created. Never retry on a newer version.
+    try {
+      await deleteZoteroItem(settings, okItem.key, okItem.version);
+    } catch {
+      throw new Error('上传失败，未能清理新建的 Zotero 附件 ' + okItem.key + '，请核对后重试');
+    }
+    throw error;
+  }
+  const { md5, mtime } = uploaded;
 
   // Best-effort PATCH md5/mtime so Zotero desktop recognizes the WebDAV zip immediately
   let finalVer = okItem.version;
@@ -1960,7 +2059,7 @@ export async function uploadMarkdownNoteAsAttachment(
   }
 
   // 3. Add newly created attachment into local IndexedDB so it appears immediately
-  await saveCachedTextAttachment(okItem.key, filename, markdown);
+  await saveCachedTextAttachment(okItem.key, filename, markdown, finalVer);
   await putItems([
     {
       key: okItem.key,
@@ -2047,47 +2146,59 @@ export async function updateItemMetadataInZotero(
     return localUpdated;
   }
 
-  const bodyPayload: Record<string, unknown> = {};
-  if (patch.tags !== undefined) {
-    bodyPayload.tags = nextTags.map((t) => ({ tag: t }));
-  }
-  if (patch.collections !== undefined) {
-    bodyPayload.collections = nextCollections;
-  }
-  if (patch.readingStatus !== undefined) {
-    bodyPayload.extra = nextExtra || '';
+  // Replay only the membership changes made here on the latest remote list.
+  function mergeList(base: string[], edited: string[], latest: string[]) {
+    const removed = new Set(base.filter(value => !edited.includes(value)));
+    return [...new Set([...latest.filter(value => !removed.has(value)), ...edited.filter(value => !base.includes(value))])];
   }
 
-  const sendPatch = (v: number) =>
-    smartFetch(`${ZOTERO_API_BASE}/users/${settings.zotero.userId}/items/${item.key}`, {
+  const typedTags = (data: Record<string, unknown>) => {
+    const tags = readTags(data);
+    return localUpdated.tags.map(tag => tags.find(t => t.tag === tag) ?? { tag });
+  };
+  const sendPatch = (v: number, data: Record<string, unknown>) => {
+    const body: Record<string, unknown> = {};
+    if (patch.tags !== undefined) body.tags = typedTags(data);
+    if (patch.collections !== undefined) body.collections = localUpdated.collections;
+    if (patch.readingStatus !== undefined) body.extra = localUpdated.extra;
+    return smartFetch(ZOTERO_API_BASE + '/users/' + settings.zotero.userId + '/items/' + item.key, {
       method: 'PATCH',
       headers: zoteroHeaders(settings.zotero.apiKey, {
         'Content-Type': 'application/json',
         'If-Unmodified-Since-Version': String(v),
       }),
-      body: JSON.stringify(bodyPayload),
+      body: JSON.stringify(body),
       useProxy: true,
     });
+  };
 
   let version = item.version ?? 0;
-  let res = await sendPatch(version);
+  let res = await sendPatch(version, item.rawData ?? {});
   if (res.status === 412) {
     const remote = await fetchRemoteItemRaw(settings, item.key);
-    if (remote) {
-      version = remote.version;
-      res = await sendPatch(version);
-    }
+    if (!remote) throw new Error('Zotero 条目已被删除，请重新同步');
+    const data = remote.data;
+    version = remote.version;
+    const { tags, collections, extra = '' } = rebaseItemMetadata(item, data);
+    localUpdated.tags = patch.tags ? mergeList(item.tags, patch.tags, tags) : tags;
+    localUpdated.collections = patch.collections
+      ? mergeList(item.collections, patch.collections, collections) : collections;
+    localUpdated.extra = patch.readingStatus ? upsertReadingStatusInExtra(extra, patch.readingStatus) : extra;
+    localUpdated.rawData = data;
+    res = await sendPatch(version, data);
   }
-
-  if (!res.ok) {
-    await putItems([localUpdated]);
-    throw new Error(`已保存到本机，但回传 Zotero 失败（HTTP ${res.status}）`);
-  }
-
+  if (!res.ok) throw new Error('回传 Zotero 失败，请重新同步后再试（HTTP ' + res.status + '）');
   const newVer = Number(res.headers.get('Last-Modified-Version') || version + 1);
-  const synced: ZoteroItem = {
+  const synced = {
     ...localUpdated,
     version: newVer,
+    rawData: {
+      ...localUpdated.rawData,
+      version: newVer,
+      extra: localUpdated.extra,
+      collections: localUpdated.collections,
+      tags: typedTags(localUpdated.rawData ?? {}),
+    },
   };
   await putItems([synced]);
   return synced;
@@ -2126,6 +2237,18 @@ export function enrichItemFromRawData(item: ZoteroItem): ZoteroItem {
   };
 }
 
+// A response to a rebased Extra update must not pair the new version with
+// old tag/collection lists, or a later edit can erase remote changes.
+function rebaseItemMetadata(item: ZoteroItem, data: ZoteroRawItem['data']): ZoteroItem {
+  return {
+    ...item,
+    rawData: data,
+    tags: readTags(data).map(t => t.tag),
+    collections: Array.isArray(data.collections) ? data.collections : [],
+    extra: typeof data.extra === 'string' ? data.extra : '',
+  };
+}
+
 /**
  * Writes `titleTranslation: ...` into the Zotero item's `extra` field,
  * matching the exact convention of `zotero-pdf-translate` on desktop.
@@ -2135,7 +2258,7 @@ export async function updateItemTitleTranslationInZotero(
   item: ZoteroItem,
   translatedTitle: string,
 ): Promise<ZoteroItem> {
-  const updatedExtra = upsertTitleTranslationInExtra(item.extra || '', translatedTitle);
+  let updatedExtra = upsertTitleTranslationInExtra(item.extra || '', translatedTitle);
   const localUpdated: ZoteroItem = {
     ...item,
     titleTranslation: translatedTitle.trim(),
@@ -2147,28 +2270,33 @@ export async function updateItemTitleTranslationInZotero(
     return localUpdated;
   }
 
-  const res = await smartFetch(
-    `${ZOTERO_API_BASE}/users/${settings.zotero.userId}/items/${item.key}`,
+  let version = item.version;
+  const send = () => smartFetch(
+    ZOTERO_API_BASE + '/users/' + settings.zotero.userId + '/items/' + item.key,
     {
       method: 'PATCH',
       headers: zoteroHeaders(settings.zotero.apiKey, {
         'Content-Type': 'application/json',
-        'If-Unmodified-Since-Version': String(item.version ?? 0),
+        'If-Unmodified-Since-Version': String(version),
       }),
       body: JSON.stringify({ extra: updatedExtra }),
       useProxy: true,
     },
   );
-
-  if (!res.ok) {
-    // Still save locally so user sees the translation, then report error
-    await putItems([localUpdated]);
-    throw new Error(`标题翻译已保存到本机，但回传 Zotero 失败（HTTP ${res.status}）`);
+  let res = await send();
+  if (res.status === 412) {
+    const remote = await fetchRemoteItemRaw(settings, item.key);
+    if (!remote) throw new Error('Zotero 条目已被删除');
+    version = remote.version;
+    Object.assign(localUpdated, rebaseItemMetadata(localUpdated, remote.data));
+    updatedExtra = upsertTitleTranslationInExtra(localUpdated.extra || '', translatedTitle);
+    res = await send();
   }
-
-  const newVer = Number(res.headers.get('Last-Modified-Version') || (item.version || 0) + 1);
+  if (!res.ok) throw new Error('标题翻译回传 Zotero 失败（HTTP ' + res.status + '）');
+  const newVer = Number(res.headers.get('Last-Modified-Version') || version + 1);
   const synced: ZoteroItem = {
-    ...localUpdated,
+    ...localUpdated, extra: updatedExtra,
+    rawData: { ...localUpdated.rawData, extra: updatedExtra, version: newVer },
     version: newVer,
   };
   await putItems([synced]);
@@ -2262,17 +2390,19 @@ export async function syncReadingProgressToZoteroExtra(
     const remote = await fetchRemoteItemRaw(settings, item.key);
     if (remote) {
       version = remote.version;
-      updatedExtra = buildExtra(typeof remote.data.extra === 'string' ? remote.data.extra : item.extra || '');
+      item = rebaseItemMetadata(item, remote.data);
+      updatedExtra = buildExtra(item.extra || '');
       res = await sendPatch(version, updatedExtra);
     }
   }
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error('回传阅读进度失败（HTTP ' + res.status + '）');
 
   const newVer = Number(res.headers.get('Last-Modified-Version') || version + 1);
   const updated: ZoteroItem = {
     ...item,
     version: newVer,
     extra: updatedExtra,
+    rawData: { ...item.rawData, extra: updatedExtra, version: newVer },
     dateModified: new Date().toISOString(),
   };
   await putItems([updated]);

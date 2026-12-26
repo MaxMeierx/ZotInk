@@ -6,6 +6,7 @@ export interface ZoteroSettings {
   syncReadingProgressToExtra: boolean;
   lastLibraryVersion: number;
   lastSyncedAt?: number;
+  pendingSplitGroups?: { parent: string; group: string }[];
 }
 
 export interface WebDavSettings {
@@ -250,6 +251,7 @@ export type AnnotationType = 'highlight' | 'underline' | 'ink' | 'note' | 'text'
 export type SyncStatus = 'synced' | 'pending_create' | 'pending_update' | 'pending_delete';
 
 export interface PaperAnnotation {
+  deleteUserId?: string;
   id: string;
   zoteroKey?: string;
   zoteroVersion?: number;
@@ -276,11 +278,16 @@ export interface PaperNote {
   zoteroVersion?: number;
   /** Continuation Zotero child note keys when a long note auto-splits beyond Zotero's 250KB single-note cap */
   continuationKeys?: NoteContinuationRef[];
+  deleteLinkedAttachment?: boolean;
+  deleteUserId?: string;
+  deleteWebDav?: { url: string; username: string };
+  deleteConflict?: boolean;
   /** Shared group ID for reassembling multi-part Zotero child notes */
   splitGroupId?: string;
   /** Optional linked Zotero `.md` file attachment key for in-place update & rename */
   attachmentKey?: string;
   attachmentVersion?: number;
+  attachmentNeedsReview?: boolean;
   attachmentFilename?: string;
   parentItemKey: string;
   title: string;
@@ -293,6 +300,7 @@ export interface PaperNote {
 }
 
 export interface NoteSyncConflict {
+  attachmentFilename?: string;
   note: PaperNote;
   remoteKey: string;
   remoteVersion: number;
@@ -300,6 +308,8 @@ export interface NoteSyncConflict {
   remoteMarkdown: string;
   remoteTitle: string;
   remoteDateModified?: string;
+  remoteGroupId?: string;
+  remoteContinuations?: NoteContinuationRef[];
 }
 
 export interface ZotInkBackupPayload {

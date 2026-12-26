@@ -64,6 +64,9 @@ import {
   exportLocalBackup,
   getLocalCacheStats,
   importLocalBackup,
+  getRestoreSnapshot,
+  hasRestoreSnapshot,
+  loadSettings,
   type LocalCacheStats,
 } from '../services/db';
 import { isNativeApp } from '../services/http';
@@ -81,7 +84,9 @@ export type SettingsTab =
 interface SettingsModalProps {
   settings: AppSettings;
   initialTab?: SettingsTab;
-  onSave: (next: AppSettings) => void;
+  onSave: (next: AppSettings) => Promise<void>;
+  syncing: boolean;
+  onRestored: () => void;
   onCacheCleared: () => void;
   onClose: () => void;
 }
@@ -144,12 +149,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   initialTab,
   onSave,
+  syncing,
+  onRestored,
   onCacheCleared,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab || 'zotero');
   const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
 
+  const [saving, setSaving] = useState(false);
   const [zoteroTesting, setZoteroTesting] = useState(false);
   const [zoteroMsg, setZoteroMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -177,7 +185,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [cacheStats, setCacheStats] = useState<LocalCacheStats | null>(null);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
-  const [backupIncludeSecrets, setBackupIncludeSecrets] = useState(true);
+  const [backupIncludeSecrets, setBackupIncludeSecrets] = useState(false);
+  const [hasSnapshot, setHasSnapshot] = useState(false);
   const [restoreMode, setRestoreMode] = useState<'merge' | 'overwrite'>('merge');
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -234,21 +243,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleImportBackupFile = async (file: File) => {
+  const handleImportBackupFile = async (file?: File) => {
+    if (syncing || backupBusy) return;
+    const mode = file ? restoreMode : 'overwrite';
+    if (mode === 'overwrite' && !window.confirm(file
+      ? '覆盖本机设置和笔记等数据？恢复前会自动保存一份本机快照。切换账号会清理远端文献和附件缓存。'
+      : '恢复到上次覆盖前的本机快照？当前数据将成为新的快照。')) return;
     setBackupBusy(true);
     setBackupMsg(null);
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const res = await importLocalBackup(parsed, restoreMode);
+      const parsed = file ? JSON.parse(await file.text()) : await getRestoreSnapshot();
+      const res = await importLocalBackup(parsed, mode);
+      if (mode === 'overwrite') setHasSnapshot(true);
       refreshCacheStats();
-      onCacheCleared();
-      if (parsed && typeof parsed === 'object' && 'settings' in parsed && (parsed as { settings?: AppSettings }).settings) {
-        setDraft(structuredClone((parsed as { settings: AppSettings }).settings));
-      }
+      setDraft(await loadSettings());
+      onRestored();
       setBackupMsg({
         ok: true,
-        text: `恢复成功（${restoreMode === 'merge' ? '合并模式' : '覆盖模式'}）：${
+        text: `恢复成功（${mode === 'merge' ? '合并模式' : '覆盖模式'}）：${
           res.settingsRestored ? '已恢复配置，' : ''
         }笔记 ${res.notes} 条、批注 ${res.annotations} 条、阅读进度 ${res.readingProgress} 条、AI 对话 ${res.chatSessions} 组、自选图表 ${res.customFigures} 个`,
       });
@@ -279,6 +291,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     refreshCacheStats();
+    void hasRestoreSnapshot().then(setHasSnapshot);
   }, []);
 
   const handleTestZotero = async () => {
@@ -638,7 +651,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return fetchedModels.filter((m) => m.toLowerCase().includes(q));
   }, [fetchedModels, fetchedSearch]);
 
-  const handleSaveFinal = () => {
+  const handleSaveFinal = async () => {
+    if (backupBusy || syncing || saving || zoteroTesting) return;
     const defProv =
       draft.ai.providers.find((p) => p.id === draft.ai.defaultProviderId) || draft.ai.providers[0];
     const syncedDraft: AppSettings = {
@@ -650,8 +664,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         model: defProv ? draft.ai.defaultModel || defProv.models[0] || '' : '',
       },
     };
-    onSave(syncedDraft);
-    onClose();
+    setSaving(true);
+    try {
+      syncedDraft.zotero = { ...draft.zotero };
+      const z = syncedDraft.zotero;
+      if (z.apiKey && z.apiKey !== settings.zotero.apiKey) {
+        const info = await verifyZoteroApiKey(z.apiKey);
+        z.userId = info.userId;
+        z.username = info.username;
+      } else if (!z.apiKey || settings.zotero.userId) {
+        z.userId = settings.zotero.userId;
+        z.username = settings.zotero.username;
+      }
+      if (z.userId === settings.zotero.userId) {
+        z.lastLibraryVersion = settings.zotero.lastLibraryVersion;
+        z.lastSyncedAt = settings.zotero.lastSyncedAt;
+        z.pendingSplitGroups = settings.zotero.pendingSplitGroups;
+      } else if (settings.zotero.userId) {
+        if (!window.confirm('切换 Zotero 账号将收起原账号的笔记和批注，并清理远端文献缓存。切回原账号可恢复笔记和批注。继续吗？')) return;
+        if (draft.webdav.url === settings.webdav.url && draft.webdav.username === settings.webdav.username) {
+          syncedDraft.webdav = { ...draft.webdav, enabled: false, password: '' };
+        }
+      }
+      await onSave(syncedDraft);
+      onClose();
+    } catch (err) {
+      setActiveTab('zotero');
+      setZoteroMsg({ ok: false, text: err instanceof Error ? err.message : '设置保存失败' });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const activeEngineMeta = TRANSLATOR_ENGINES.find((e) => e.id === draft.translator.engine);
@@ -2033,7 +2075,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>本地配置与数据备份 / 恢复</span>
                   </div>
                   <p className="text-[11px] text-slate-500 leading-relaxed">
-                    一键导出/恢复本机所有设置（Zotero、WebDAV、AI 供应商与模型、翻译与画笔偏好）、本地笔记、批注、阅读进度、AI 对话历史及自定义图表，方便重装 APK 或换机迁移（不含大体积离线 PDF 缓存）。
+                    一键导出/恢复本机所有设置（Zotero、WebDAV、AI 供应商与模型、翻译与画笔偏好）、本地笔记、批注、阅读进度、AI 对话历史及自定义图表，方便重装 APK 或换机迁移（不含大体积离线 PDF 缓存）。恢复后将返回文库，下次同步会重新拉取文献。备份中待删除的笔记和批注会恢复可见，需要删除时请重新确认。
                   </p>
 
                   <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
@@ -2043,7 +2085,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) => setBackupIncludeSecrets(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600"
                     />
-                    <span>导出时包含 API Key 与 WebDAV 密码（个人换机迁移建议勾选）</span>
+                    <span>在 JSON 中明文保存 API Key 与 WebDAV 密码</span>
                   </label>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -2088,14 +2130,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <button
                       type="button"
-                      disabled={backupBusy}
+                      disabled={backupBusy || syncing}
                       onClick={() => backupFileInputRef.current?.click()}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                     >
                       <Upload className="h-3.5 w-3.5" />
-                      <span>从备份恢复</span>
+                      <span>{syncing ? '同步结束后可恢复' : '从备份恢复'}</span>
                     </button>
 
+                    {hasSnapshot && (
+                      <button type="button" disabled={backupBusy || syncing} onClick={() => void handleImportBackupFile()}
+                        className="rounded-xl border bg-white px-3 py-2 text-xs text-blue-700">
+                        恢复上次覆盖前的快照
+                      </button>
+                    )}
                     <input
                       ref={backupFileInputRef}
                       type="file"
@@ -2258,11 +2306,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             取消
           </button>
           <button
+            disabled={backupBusy || syncing || saving || zoteroTesting}
             onClick={handleSaveFinal}
             className="flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
           >
             <Save className="h-4 w-4" />
-            <span>保存设置</span>
+            <span>{syncing ? '同步完成后可保存' : saving ? '正在保存…' : '保存设置'}</span>
           </button>
         </div>
       </div>

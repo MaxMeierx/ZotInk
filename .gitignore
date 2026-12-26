@@ -7,4 +7,7 @@ android/
 *.log
 *.deb
 *.apk
+*.keystore
+*.jks
+.signing/
 .DS_Store

@@ -9,7 +9,8 @@
  * 2. res/values/styles.xml: transparent system bars + launch-screen fullscreen
  * 3. MainActivity.java: true edge-to-edge immersive fullscreen (hides status & navigation bars
  *    with swipe-to-reveal, draws into cutout/landscape top edges with no blank strip, preserves IME resize)
- * 4. app/build.gradle: synchronizes versionName & monotonic versionCode from tag / package.json
+ * 4. app/build.gradle: synchronizes versionName & monotonic versionCode from tag / package.json,
+ *    and wires fixed signing keystore (if configured via env vars or .signing/signing.env)
  */
 
 import fs from 'node:fs';
@@ -28,6 +29,65 @@ function findFileRecursive(dir, targetName) {
     }
   }
   return null;
+}
+
+function parseSimpleEnvFile(filePath) {
+  const out = {};
+  if (!fs.existsSync(filePath)) return out;
+  const content = fs.readFileSync(filePath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function escapeJavaProperty(val) {
+  return String(val).replace(/\\/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+}
+
+export function resolveSigningConfig(rootDir = process.cwd()) {
+  const localEnv = parseSimpleEnvFile(path.join(rootDir, '.signing', 'signing.env'));
+  const keystorePathRaw = (
+    process.env.ZOTINK_KEYSTORE_PATH ||
+    localEnv.ZOTINK_KEYSTORE_PATH ||
+    ''
+  ).trim();
+  const storePassword = (
+    process.env.ZOTINK_KEYSTORE_PASSWORD ||
+    localEnv.ZOTINK_KEYSTORE_PASSWORD ||
+    ''
+  ).trim();
+  const keyAlias = (process.env.ZOTINK_KEY_ALIAS || localEnv.ZOTINK_KEY_ALIAS || 'zotink').trim();
+  const keyPassword = (
+    process.env.ZOTINK_KEY_PASSWORD ||
+    localEnv.ZOTINK_KEY_PASSWORD ||
+    storePassword
+  ).trim();
+
+  if (!keystorePathRaw || !storePassword || !keyAlias) {
+    return null;
+  }
+  const absPath = path.isAbsolute(keystorePathRaw)
+    ? keystorePathRaw
+    : path.resolve(rootDir, keystorePathRaw);
+  if (!fs.existsSync(absPath)) {
+    return null;
+  }
+  return {
+    keystorePath: absPath,
+    storePassword,
+    keyAlias,
+    keyPassword,
+  };
 }
 
 export function resolveAndroidVersion(rootDir = process.cwd()) {
@@ -60,6 +120,7 @@ export function resolveAndroidVersion(rootDir = process.cwd()) {
 
 export function patchAndroidAppProject(androidDir, rootDir = process.cwd()) {
   const { versionName, versionCode } = resolveAndroidVersion(rootDir);
+  const signing = resolveSigningConfig(rootDir);
 
   // 1. AndroidManifest.xml
   const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
@@ -99,12 +160,57 @@ export function patchAndroidAppProject(androidDir, rootDir = process.cwd()) {
     fs.writeFileSync(stylesPath, styles, 'utf8');
   }
 
-  // 3. app/build.gradle (sync versionCode & versionName)
-  const appBuildGradlePath = path.join(androidDir, 'app', 'build.gradle');
+  // 3. app/build.gradle (sync versionCode & versionName + optional fixed signing config)
+  const appDir = path.join(androidDir, 'app');
+  const appBuildGradlePath = path.join(appDir, 'build.gradle');
   if (fs.existsSync(appBuildGradlePath)) {
     let gradle = fs.readFileSync(appBuildGradlePath, 'utf8');
     gradle = gradle.replace(/\bversionCode\s+\d+/, `versionCode ${versionCode}`);
     gradle = gradle.replace(/\bversionName\s+"[^"]*"/, `versionName "${versionName}"`);
+
+    const appKeystoreDest = path.join(appDir, 'zotink-signing.keystore');
+    const appKeystorePropsDest = path.join(appDir, 'keystore.properties');
+
+    if (signing) {
+      fs.copyFileSync(signing.keystorePath, appKeystoreDest);
+      const propsContent = [
+        `storeFile=zotink-signing.keystore`,
+        `storePassword=${escapeJavaProperty(signing.storePassword)}`,
+        `keyAlias=${escapeJavaProperty(signing.keyAlias)}`,
+        `keyPassword=${escapeJavaProperty(signing.keyPassword)}`,
+        '',
+      ].join('\n');
+      fs.writeFileSync(appKeystorePropsDest, propsContent, 'utf8');
+
+      if (!gradle.includes('BEGIN ZOTINK SIGNING')) {
+        const signingBlock = `    // BEGIN ZOTINK SIGNING
+    signingConfigs {
+        zotink {
+            def ksPropsFile = file("keystore.properties")
+            if (ksPropsFile.exists()) {
+                def ksProps = new Properties()
+                ksPropsFile.withInputStream { ksProps.load(it) }
+                storeFile file(ksProps.getProperty("storeFile"))
+                storePassword ksProps.getProperty("storePassword")
+                keyAlias ksProps.getProperty("keyAlias")
+                keyPassword ksProps.getProperty("keyPassword")
+            }
+        }
+    }
+    // END ZOTINK SIGNING
+    buildTypes {
+        debug {
+            if (file("keystore.properties").exists()) {
+                signingConfig signingConfigs.zotink
+            }
+        }
+        release {
+            if (file("keystore.properties").exists()) {
+                signingConfig signingConfigs.zotink
+            }`;
+        gradle = gradle.replace(/\s*buildTypes\s*\{\s*release\s*\{/, `\n${signingBlock}`);
+      }
+    }
     fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
   }
 
@@ -211,13 +317,15 @@ public class MainActivity extends BridgeActivity {
     fs.writeFileSync(mainActivityPath, patchedJava, 'utf8');
   }
 
-  return { versionName, versionCode };
+  return { versionName, versionCode, signedWithFixedKey: Boolean(signing) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const androidDir = path.resolve(process.argv[2] || path.join(process.cwd(), 'android'));
-  const { versionName, versionCode } = patchAndroidAppProject(androidDir);
+  const { versionName, versionCode, signedWithFixedKey } = patchAndroidAppProject(androidDir);
   console.log(
-    `✓ 已写入安卓清单、全屏边缘延伸与版本配置（v${versionName} / versionCode=${versionCode}）：${androidDir}`,
+    `✓ 已写入安卓清单、全屏边缘延伸与版本配置（v${versionName} / versionCode=${versionCode} / ${
+      signedWithFixedKey ? '固定签名密钥已启用' : '使用默认调试签名'
+    }）：${androidDir}`,
   );
 }

@@ -270,8 +270,8 @@ function patchAndroidConfig(sdkDir) {
     fs.writeFileSync(wrapperPath, wrap, 'utf8');
   }
 
-  // 5. AndroidManifest.xml + styles.xml + MainActivity.java (cleartext HTTP, largeHeap, immersive fullscreen)
-  patchAndroidAppProject(androidDir);
+  // 5. AndroidManifest.xml + styles.xml + MainActivity.java + signing (cleartext HTTP, largeHeap, immersive fullscreen, fixed keystore)
+  return patchAndroidAppProject(androidDir, rootDir);
 }
 
 async function main() {
@@ -303,9 +303,13 @@ async function main() {
   const javaHome = await ensureJdk17();
   const { sdkDir, androidUserHome } = await ensureAndroidSdk(javaHome);
 
-  logStep('4/5 写入国内加速镜像与安卓清单配置');
-  patchAndroidConfig(sdkDir);
-  console.log('✓ 安卓构建配置完成');
+  logStep('4/5 写入国内加速镜像、固定签名与安卓清单配置');
+  const patchInfo = patchAndroidConfig(sdkDir);
+  console.log(
+    `✓ 安卓构建配置完成（v${patchInfo.versionName} / versionCode=${patchInfo.versionCode} / ${
+      patchInfo.signedWithFixedKey ? '已启用固定签名密钥' : '未配置固定密钥，使用默认调试签名'
+    }）`,
+  );
 
   logStep('5/5 执行 Gradle 编译生成 APK');
   const gradleHome = path.join(toolsDir, 'gradle-home');

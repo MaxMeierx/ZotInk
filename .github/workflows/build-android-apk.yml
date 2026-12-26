@@ -42,7 +42,27 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Patch AndroidManifest, styles, and MainActivity for immersive fullscreen & LAN HTTP
+      - name: Decode fixed Android signing keystore (if configured in Secrets)
+        env:
+          ZOTINK_KEYSTORE_BASE64: ${{ secrets.ZOTINK_KEYSTORE_BASE64 }}
+          ZOTINK_KEYSTORE_PASSWORD: ${{ secrets.ZOTINK_KEYSTORE_PASSWORD }}
+          ZOTINK_KEY_ALIAS: ${{ secrets.ZOTINK_KEY_ALIAS }}
+          ZOTINK_KEY_PASSWORD: ${{ secrets.ZOTINK_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ZOTINK_KEYSTORE_BASE64" ]; then
+            mkdir -p .signing
+            printf '%s' "$ZOTINK_KEYSTORE_BASE64" | base64 --decode > .signing/zotink-release.keystore
+            echo "ZOTINK_KEYSTORE_PATH=.signing/zotink-release.keystore" >> "$GITHUB_ENV"
+            echo "✓ Fixed Android signing keystore loaded from GitHub Secrets"
+          else
+            echo "ℹ No ZOTINK_KEYSTORE_BASE64 secret configured; falling back to default debug keystore"
+          fi
+
+      - name: Patch AndroidManifest, styles, signing, and MainActivity for immersive fullscreen & LAN HTTP
+        env:
+          ZOTINK_KEYSTORE_PASSWORD: ${{ secrets.ZOTINK_KEYSTORE_PASSWORD }}
+          ZOTINK_KEY_ALIAS: ${{ secrets.ZOTINK_KEY_ALIAS }}
+          ZOTINK_KEY_PASSWORD: ${{ secrets.ZOTINK_KEY_PASSWORD }}
         run: node scripts/patch-android-project.mjs android
 
       - name: Build Debug APK

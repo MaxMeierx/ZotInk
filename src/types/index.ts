@@ -279,6 +279,9 @@ export interface ReadingImage {
   label: string;
   url: string;
   rect?: number[];
+  /** Manual override and the resolved label saved with a sent attachment. */
+  figure?: string;
+  matchedFigure?: string;
 }
 
 export interface ReadingCitation {

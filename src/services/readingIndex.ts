@@ -11,6 +11,7 @@ export interface ReadingPage {
   page: number;
   blocks: Block[];
   lines: TextLine[];
+  bounds?: number[];
 }
 
 export function documentVersion(doc: PDFDocumentProxy) {
@@ -50,7 +51,7 @@ export class ReadingIndex {
 
   private async restore() {
     const cached = await (await getDb()).get('readingIndexes', this.key);
-    if (cached?.version === documentVersion(this.doc)) {
+    if (cached?.version === documentVersion(this.doc) && cached.pages.every(p => p.bounds)) {
       for (const page of cached.pages) this.pages.set(page.page, Promise.resolve(page));
       this.saved = true;
     }
@@ -68,6 +69,7 @@ export class ReadingIndex {
           const paragraphs = await extractPageParagraphs(page, n - 1, lines);
           return {
             page: n,
+            bounds: page.view,
             lines,
             blocks: splitPage(
               n,

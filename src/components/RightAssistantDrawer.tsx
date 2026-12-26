@@ -1,3 +1,5 @@
+import ReadingImageAttachment from './ReadingImageAttachment';
+import { isFormulaQuestion } from '../services/figureCaptions';
 import { ReadingIndex, documentVersion } from '../services/readingIndex';
 import {
   DEEP_READ,
@@ -1735,7 +1737,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                     }`}
                   >
                     {msg.image && <details className="mb-1">
-                      <summary>已附图 · {msg.image.label}</summary>
+                      <summary>已附图 · {msg.image.label}{msg.image.matchedFigure && ' · ' + msg.image.matchedFigure}</summary>
                       <img className="mt-1 max-w-full rounded" src={msg.image.url} alt={msg.image.label} />
                     </details>}
                     {msg.quote && (
@@ -1908,11 +1910,14 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                   scope === 'page' ? '本次只读第 ' + (readingProgress?.currentPage || 1) + ' 页' : '本次只读选中的材料'}
               </div>
             )}
-            {image && <div className="mb-2 flex items-center gap-2 rounded-lg border p-1 text-xs">
-              <img className="h-14 max-w-[40%] object-contain" alt={image.label} src={image.url}/>
-              <span className="flex-1">{image.label}</span>
-              <button disabled={streamingChat} onClick={()=>{setImage(undefined);setScope('auto');}} aria-label="移除图片"><X className="h-4 w-4"/></button>
-            </div>}
+            {image && (
+              <ReadingImageAttachment
+                image={image} index={index} scope={scope} disabled={streamingChat}
+                formula={isFormulaQuestion(chatInput)}
+                onChange={setImage} onImageOnly={() => setScope('selection')}
+                onRemove={() => { setImage(undefined); setScope('auto'); }}
+              />
+            )}
             {attachedQuote && !image && (
               <div
                 className={`mb-2 flex items-start justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] transition ${

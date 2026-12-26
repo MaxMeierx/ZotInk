@@ -40,7 +40,7 @@ function setup(windowSize = 65536) {
     contextWindows: { m: windowSize },
   };
   const r = {
-    index: { page: async (n) => pages[n - 1], all: async () => pages },
+    index: { doc: { numPages: pages.length }, page: async (n) => pages[n - 1], all: async () => pages },
     settings: { providers: [provider], systemPrompt: 'Answer briefly' },
     model: 'm',
     providerId: 'p',
@@ -222,4 +222,126 @@ test('底层 fetch 忽略 AbortSignal 时（模拟安卓 CapacitorHttp），停�
   const start = Date.now();
   await assert.rejects(agent.runReadingAgent(r), { name: 'AbortError' });
   assert(Date.now() - start < 500, 'abort should reject immediately without waiting for fetch');
+});
+
+const captions = await server.ssrLoadModule('/src/services/figureCaptions.ts');
+function figureSetup() {
+  const env = setup();
+  const { r, pages } = env;
+  const line = (text, y) => ({ text, x: 42, y, h: 10, maxX: 282 });
+  const page = (n, lines) => {
+    pages[n - 1] = {
+      page: n, bounds: [0, 0, 600, 800], lines,
+      blocks: splitPage(n, lines.map(l => l.text)),
+    };
+  };
+  page(3, [
+    line('b PCA IVF IVO', 640),
+    line('Several genes were dysregulated in IVF-conceived blastocysts (Fig. 2g), which may result in another process.', 124),
+    line('Fig. 3a shows the results of another comparison.', 107),
+  ]);
+  page(4, [
+    line('Fig. 1 | Moderate transcriptional differences between IVO and IVF.', 725),
+    line('b PCA on transcription data. c Heatmaps. '.repeat(12), 712),
+    line('Another reference (Fig. 3b).', 699),
+  ]);
+  r.page = 3;
+  r.user = {
+    role: 'user', content: '解释这张图',
+    image: { page: 3, label: '第 3 页框选', rect: [35, 176, 570, 760], url: 'data:image/jpeg;base64,TEST' },
+  };
+  return { ...env, line, page };
+}
+
+test('跨页框图只用正式图注，替换原段落且不增加请求、图片和文本预算', async () => {
+  const { r, calls, pages } = figureSetup();
+  const answer = await agent.runReadingAgent(r);
+  assert.equal(answer.image.matchedFigure, 'Fig. 1');
+  assert.equal(calls.length, 1);
+  const content = calls[0].messages[1].content;
+  assert.equal(content.length, 2);
+  assert.equal(content[1].image_url.url, r.user.image.url);
+  assert.match(content[0].text, /附图：Fig\. 1/);
+  assert.match(content[0].text, /Moderate transcriptional/);
+  assert.doesNotMatch(content[0].text, /Fig\. [23]|blastocysts/);
+  const old = pages[2].blocks[1];
+  const cost = text => agent.estimateTokens(text);
+  assert(cost(content[0].text.split('材料：\n')[1]) <= cost('[' + old.id + '] ' + old.text));
+  const cite = agent.verifyAnswer('解释 [[' + answer.used[0].id + '|Moderate transcriptional]] [[IMG]]',
+    answer.used, answer.pages, answer.image);
+  assert.deepEqual(cite.sources.map(s => s.page), [4, 3]);
+  assert.equal(cite.sources[0].rects.length, 1);
+  r.history = [{ ...r.user, image: answer.image }, { role: 'assistant', content: '回答', topic: answer.topic }];
+  r.user = { role: 'user', content: '那 g 图呢？' };
+  await agent.runReadingAgent(r);
+  assert.equal(calls.length, 2);
+  assert.match(JSON.stringify(calls[1]), /Fig\. 1/);
+  assert.doesNotMatch(JSON.stringify(calls[1]), /image_url|Fig\. [23]/);
+  // Compare against the same follow-up before a figure association was saved.
+  r.history = [
+    { ...r.history[0], image: { ...answer.image, matchedFigure: undefined } },
+    { role: 'assistant', content: '回答', topic: answer.image.label },
+  ];
+  await agent.runReadingAgent(r);
+  assert(cost(calls[1].messages[1].content) <= cost(calls[2].messages[1].content));
+});
+
+test('正文引用、相邻图号、补充图不串图，候选冲突时保留手动选择', async () => {
+  const { r, calls, page, line } = figureSetup();
+  for (const text of ['Fig. 2g', 'Fig. 2 shows a trend', 'See Fig. 2', '图2所示', 'Fig. 2 (a) illustrates']) {
+    assert.equal(captions.captionHeading(text), undefined, text);
+  }
+  assert(captions.referencesOnly('Shown in Fig. 1c.', 'Fig. 1'));
+  for (const text of ['Fig. 10', 'Fig. 1c and Fig. 2g', 'Supplementary Fig. 1']) {
+    assert(!captions.referencesOnly(text, 'Fig. 1'));
+  }
+  page(4, [line('Fig. 1 | First caption', 725), line('Fig. 2 | Second caption', 660)]);
+  const unknown = await agent.runReadingAgent(r);
+  assert.equal(unknown.image.matchedFigure, undefined);
+  assert.doesNotMatch(JSON.stringify(calls[0]), /Fig\.|blastocysts/);
+  r.user.image.figure = '图 2';
+  const manual = await agent.runReadingAgent(r);
+  assert.equal(manual.image.matchedFigure, 'Fig. 2');
+  assert.match(JSON.stringify(calls[1]), /Second caption/);
+  assert.doesNotMatch(JSON.stringify(calls[1]), /First caption|blastocysts/);
+  r.user.image.figure = 'Fig. S7';
+  const custom = await agent.runReadingAgent(r);
+  assert.equal(custom.image.matchedFigure, 'Fig. S7');
+  assert.equal(custom.used.length, 0);
+});
+
+test('仅选区、当前页和公式不误带跨页图注，零文本预算只替换附图标识', async () => {
+  const { r, calls, page } = figureSetup();
+  for (const scope of ['selection', 'page', 'auto']) {
+    r.scope = scope;
+    if (scope === 'auto') r.user.content = '解释这个公式';
+    const result = await agent.runReadingAgent(r);
+    assert.equal(result.image.matchedFigure, undefined);
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)), /Fig\. 1|Moderate transcriptional/);
+    if (scope === 'selection') assert.deepEqual(result.used, []);
+  }
+  page(3, []);
+  r.user.content = '解释这张图';
+  const result = await agent.runReadingAgent(r);
+  assert.equal(result.image.matchedFigure, 'Fig. 1');
+  assert.equal(result.used.length, 0);
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)), /材料：|Moderate transcriptional/);
+});
+
+test('同页优先匹配框选所在栏，跨页需靠近分页处，小选区缺乏证据时不猜号', () => {
+  const { r, pages, line, page } = figureSetup();
+  const image = { ...r.user.image, rect: [30, 400, 290, 700] };
+  const match = () => captions.matchCaptions(pages.slice(1, 4), image).match?.label;
+  page(3, [
+    { ...line('Fig. 9 | Right column.', 388), x: 320, maxX: 560 },
+    line('Fig. 8 | Left column.', 380),
+  ]);
+  assert.equal(match(), 'Fig. 8');
+  page(3, [line('See Fig. 6 for details.', 380)]);
+  page(4, [line('Fig. 7 | Unrelated caption.', 440)]);
+  assert.equal(match(), undefined);
+  page(2, [line('图 5：跨页图注', 65)]);
+  assert.equal(match(), 'Fig. 5');
+  image.rect = [100, 630, 200, 680];
+  assert.equal(match(), undefined);
 });

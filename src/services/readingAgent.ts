@@ -20,6 +20,15 @@ import {
   type ReadingIndex,
   type ReadingPage,
 } from './readingIndex';
+import {
+  captionHeading,
+  figureLabel,
+  hasFigureReference,
+  isFormulaQuestion,
+  matchCaptions,
+  nearbyPages,
+  referencesOnly,
+} from './figureCaptions';
 
 export const DEEP_READ = '精读本文';
 export interface ReadingRequest {
@@ -99,16 +108,43 @@ function unique(blocks: Block[]) {
 }
 
 function findFigurePage(pages: ReadingPage[], ref: RegExpMatchArray) {
-  const prefix = /^(表|table)/i.test(ref[0])
-    ? '(?:表|table|tab\\.?)'
-    : /^(式|公式|eq)/i.test(ref[0])
-    ? '(?:公式|式|eq(?:uation)?\\.?)'
-    : '(?:图|fig(?:ure)?\\.?)';
-  const num = ref[1].replace(/\./g, '\\.');
-  const label = new RegExp('^\\s*' + prefix + '\\s*[(（]?' + num + '(?![\\d.]*\\d)', 'i');
-  const eq = /^(式|公式|eq)/i.test(ref[0]) ? new RegExp('[(（]' + num + '[)）]\\s*$') : null;
-  const hits = pages.filter((p) => p.lines.some((l) => label.test(l.text) || eq?.test(l.text)));
+  const number = ref[1].replace(/\./g, '\\.');
+  const equation = /^(式|公式|eq)/i.test(ref[0]);
+  const eq = new RegExp('(?:^\\s*(?:公式|式|eq(?:uation)?\\.?)\\s*[(（]?' + number +
+    '(?![\\d.]*\\d)|[(（]' + number + '[)）]\\s*$)', 'i');
+  const label = figureLabel(ref[0].replace(/[(（]/, ''));
+  const hits = pages.filter(p => p.lines.some(l =>
+    equation ? eq.test(l.text) : label && captionHeading(l.text)?.label === label,
+  ));
   return hits.length === 1 ? hits[0] : undefined;
+}
+
+// Replace the retrieved context within its original cost, including citation IDs.
+// A crop with no text budget can still use its label in place of the page label.
+function figureEvidence(original: Block[], label?: string, caption?: Block): Block[] {
+  if (!label || !original.length) return [];
+  const budget = estimateTokens(serialize(original));
+  const evidence: Block[] = [];
+  if (caption) {
+    const { id, page, text } = caption;
+    let end = Math.min(480, text.length);
+    while (end > 0 && estimateTokens(serialize([{ id, page, text: text.slice(0, end) }])) > budget)
+      end = Math.floor(end * 0.9);
+    if (end < text.length) {
+      const space = text.lastIndexOf(' ', end);
+      if (space > end * 0.75) end = space;
+      if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+    }
+    if (end > label.length + 4) evidence.push({ id, page, text: text.slice(0, end).trim() });
+  }
+  for (const block of original) {
+    if (!referencesOnly(block.text, label) || captionHeading(block.text)) continue;
+    if (estimateTokens(serialize([...evidence, block])) <= budget) {
+      evidence.push(block);
+      break;
+    }
+  }
+  return evidence;
 }
 
 async function pageImage(
@@ -229,7 +265,7 @@ const deepPrompt =
 const tracePrompt =
   '论文事实后标 [[段ID|连续原文短句]]，如 [[2.1|exact phrase]]。只能用提供的ID和逐字原文。看图依据用 [[IMG]]。通用知识不要引用。';
 const visualPrompt =
-  '先核对图号或复述公式，结合图注与正文。区分观察、估读、作者解释和推断。看不清请说明。';
+  '以附图标识为准，勿猜图号。区分观察、估读和推断，公式先复述。';
 
 export async function runReadingAgent(r: ReadingRequest) {
   const { index, user, scope, signal, settings, progress } = r;
@@ -250,6 +286,13 @@ export async function runReadingAgent(r: ReadingRequest) {
     !deep &&
     previous?.role === 'user' &&
     followUp.test(question);
+  const ref = question.match(figureRef);
+  const panelFollow = /(?:子图|面板|panel)\s*[a-z]\b|\b[a-z]\s*图/i.test(question);
+  const formula = isFormulaQuestion(question);
+  const priorCrop =
+    scope === 'auto' && !quote && !user.image && !ref && previous?.image?.matchedFigure &&
+    (panelFollow || (follow && /图|曲线|颜色|横轴|纵轴|坐标轴|这条|这张|面板|figure|chart|axis/i.test(question)))
+      ? previous.image : undefined;
   const topic = (
     quote ||
     user.image?.label ||
@@ -269,7 +312,6 @@ export async function runReadingAgent(r: ReadingRequest) {
     throw new Error('所附材料不在当前页，请移除附件或改用「按需」。');
   }
   if (scope === 'selection' && !quote && !user.image) throw new Error('请先划词或框选一张图片。');
-  const ref = question.match(figureRef);
   let image = user.image;
   const current = scope === 'page' ? r.page : image?.page || (user.pageIndex ?? r.page - 1) + 1;
   const concept = mode === 'local' && explanation.test(question) && !ref &&
@@ -294,6 +336,22 @@ export async function runReadingAgent(r: ReadingRequest) {
       ? previous?.image
       : undefined;
   if (carried) image = carried;
+  const crop = image?.rect ? image : priorCrop;
+  let caption: Block | undefined;
+  let figure: string | undefined;
+  if (crop && scope !== 'selection') {
+    const local = await nearbyPages(index, crop.page, scope === 'page');
+    signal.throwIfAborted();
+    const { candidates, match } = matchCaptions(local, crop, formula);
+    figure = user.image
+      ? (crop.figure && figureLabel(crop.figure)) || match?.label
+      : crop.matchedFigure;
+    caption = candidates.find(c => c.label === figure);
+    const source = local.find(p => p.page === caption?.page);
+    if (source && !pages.some(p => p.page === source.page)) pages = [...pages, source];
+  }
+  if (image?.rect) image = { ...image, matchedFigure: figure };
+
   // Only opt into a visual pass for a key result when the text explicitly points
   // to a chart, and the reader agrees. Never send all pages as images by default.
   const keyFigure =
@@ -400,9 +458,11 @@ export async function runReadingAgent(r: ReadingRequest) {
     128;
   if (budget < 150) throw new Error('图片或选段超出模型预算，请缩小范围或调整上下文窗口。');
 
+  // Keep the original retrieval terms. A resolved label is a filter, not a
+  // search term that could pull in more pages or increase the follow-up budget.
   const query = [
     question,
-    topic,
+    follow && previous?.image?.matchedFigure ? previous.image.label : topic,
     follow ? previous?.content : '',
     ref?.[1],
     detail?.slice(0, 160),
@@ -473,8 +533,9 @@ export async function runReadingAgent(r: ReadingRequest) {
     const focus = imageNeeded ? pages.find((p) => p.page === visualPage) : quote ? here : undefined;
     const focusBlocks = focus ? nearby(focus) : [];
     if (focus && !focusBlocks.length && imageNeeded) {
-      const caption = focus.blocks.find((b) => figureRef.test(b.text));
-      if (caption) focusBlocks.push(caption);
+      // For crops this block only sets the previous cost ceiling. It is never sent as a caption.
+      const fallback = focus.blocks.find(b => crop ? figureRef.test(b.text) : captionHeading(b.text));
+      if (fallback) focusBlocks.push(fallback);
     }
     const anchor = ranked[0];
     const pos = blocks.indexOf(anchor);
@@ -513,6 +574,11 @@ export async function runReadingAgent(r: ReadingRequest) {
   const execute = async (limit: number) => {
     const batches = pack(selected, whole ? limit : Math.min(limit, 1800), whole);
     used = batches.flat();
+    if (crop && scope === 'auto') {
+      used = formula && !figure
+        ? used.filter(b => !hasFigureReference(b.text))
+        : figureEvidence(used, figure, caption);
+    }
     const queryText =
       quote && batches.length === 1 && used.some((b) => b.text === quote)
         ? prompt.replace('选中：' + quote + '\n', '选中段见材料\n')
@@ -577,8 +643,9 @@ export async function runReadingAgent(r: ReadingRequest) {
     }
     signal.throwIfAborted();
     progress(batches.length > 1 ? '正在汇总各批证据' : image ? '正在看图' : '正在生成回答');
+    const imageLabel = image?.rect ? figure || '截图' : image?.label;
     const body =
-      queryText + (image ? '\n附图：' + image.label : '') + (context ? '\n材料：\n' + context : '');
+      queryText + (image ? '\n附图：' + imageLabel : '') + (context ? '\n材料：\n' + context : '');
     total += estimateTokens(instructions + body);
     requests++;
     return streamChatCompletion(
@@ -621,7 +688,7 @@ export async function runReadingAgent(r: ReadingRequest) {
   const materials = [
     label,
     mode !== 'full' && usedPages.length ? '第 ' + usedPages.join('、') + ' 页' : '',
-    image ? '已看 ' + image.label : '',
+    image ? '已看 ' + image.label + (figure ? ' · ' + figure : '') : '',
     notice,
     missing.length && (all || whole) ? '无可读文本页 ' + missing.join('、') : '',
     requests + ' 次请求 · 文本输入估计 ' + total + ' token',
@@ -634,7 +701,7 @@ export async function runReadingAgent(r: ReadingRequest) {
     pages,
     image,
     materials,
-    topic,
+    topic: figure || topic,
     deepRead: deep,
     modelLabel: provider.name + ' · ' + model,
   };

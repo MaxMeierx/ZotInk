@@ -58,11 +58,19 @@ function localCorsProxyPlugin(): Plugin {
         }
       }
 
+      const upstreamAbort = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) {
+          upstreamAbort.abort();
+        }
+      });
+
       const upstream = await fetch(target, {
         method: forwardMethod,
         headers: forwardHeaders,
         body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
         redirect: 'follow',
+        signal: upstreamAbort.signal,
       });
 
       res.statusCode = upstream.status;
@@ -79,14 +87,29 @@ function localCorsProxyPlugin(): Plugin {
 
       if (upstream.body) {
         const reader = upstream.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          res.write(value);
+        const cancelReader = () => {
+          void reader.cancel().catch(() => {});
+        };
+        upstreamAbort.signal.addEventListener('abort', cancelReader, { once: true });
+        try {
+          while (true) {
+            if (upstreamAbort.signal.aborted) break;
+            const { done, value } = await reader.read();
+            if (done || upstreamAbort.signal.aborted) break;
+            res.write(value);
+          }
+        } finally {
+          upstreamAbort.signal.removeEventListener('abort', cancelReader);
         }
       }
-      res.end();
+      if (!res.writableEnded) {
+        res.end();
+      }
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || res.writableEnded || req.destroyed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       res.statusCode = 502;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));

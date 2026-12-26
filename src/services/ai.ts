@@ -1,5 +1,5 @@
 import type { AiProviderConfig, AiSettings, ReasoningEffort } from '../types';
-import { smartFetch } from './http';
+import { createAbortError, raceWithAbort, smartFetch } from './http';
 
 export type AiMessageContentPart =
   | { type: 'text'; text: string }
@@ -392,9 +392,10 @@ export async function streamChatCompletion(
 
   // Case 1: Direct JSON response
   if (contentType.includes('application/json')) {
-    const json = (await res.json()) as {
+    const json = (await raceWithAbort(res.json(), options.signal)) as {
       choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
     };
+    if (options.signal?.aborted) throw createAbortError();
     const reasoning = json.choices?.[0]?.message?.reasoning_content || '';
     const content = json.choices?.[0]?.message?.content || '';
     if (reasoning) options.onReasoningDelta?.(reasoning);
@@ -404,7 +405,8 @@ export async function streamChatCompletion(
 
   // Case 2: Buffered SSE fallback (critical for Android CapacitorHttp WebView!)
   if (!res.body || typeof res.body.getReader !== 'function') {
-    const rawText = await res.text();
+    const rawText = await raceWithAbort(res.text(), options.signal);
+    if (options.signal?.aborted) throw createAbortError();
     if (rawText.trim().startsWith('{')) {
       try {
         const json = JSON.parse(rawText) as {
@@ -429,43 +431,61 @@ export async function streamChatCompletion(
   let fullContent = '';
   let fullReasoning = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  const onAbortStream = () => {
+    void reader.cancel().catch(() => {});
+  };
+  options.signal?.addEventListener('abort', onAbortStream, { once: true });
 
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || '';
+  try {
+    while (true) {
+      if (options.signal?.aborted) throw createAbortError();
+      const { done, value } = await raceWithAbort(reader.read(), options.signal);
+      if (options.signal?.aborted) throw createAbortError();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    const chunkParsed = parseSseBufferText(
-      lines.join('\n'),
-      (c) => {
-        fullContent += c;
-        onDelta(c);
-      },
-      (r) => {
-        fullReasoning += r;
-        options.onReasoningDelta?.(r);
-      },
-    );
-    void chunkParsed;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+
+      const chunkParsed = parseSseBufferText(
+        lines.join('\n'),
+        (c) => {
+          if (options.signal?.aborted) return;
+          fullContent += c;
+          onDelta(c);
+        },
+        (r) => {
+          if (options.signal?.aborted) return;
+          fullReasoning += r;
+          options.onReasoningDelta?.(r);
+        },
+      );
+      void chunkParsed;
+    }
+
+    if (buffer.trim() && !options.signal?.aborted) {
+      parseSseBufferText(
+        buffer,
+        (c) => {
+          fullContent += c;
+          onDelta(c);
+        },
+        (r) => {
+          fullReasoning += r;
+          options.onReasoningDelta?.(r);
+        },
+      );
+    }
+
+    return { content: fullContent, reasoning: fullReasoning };
+  } finally {
+    options.signal?.removeEventListener('abort', onAbortStream);
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
   }
-
-  if (buffer.trim()) {
-    parseSseBufferText(
-      buffer,
-      (c) => {
-        fullContent += c;
-        onDelta(c);
-      },
-      (r) => {
-        fullReasoning += r;
-        options.onReasoningDelta?.(r);
-      },
-    );
-  }
-
-  return { content: fullContent, reasoning: fullReasoning };
 }
 
 export async function translateTextStream(

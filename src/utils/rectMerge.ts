@@ -162,7 +162,7 @@ export function mergeLineRects(rawPdfRects: number[][]): number[][] {
       if (!inVerticalBand) continue;
 
       // Must also be horizontally close to at least one rect on this line (respects 2-column gutter!)
-      const maxAttachGap = Math.max(12, b.coreH * 1.35);
+      const maxAttachGap = Math.max(15, Math.min(24, b.coreH * 1.6));
       let minHorizDist = Infinity;
       for (const br of b.rects) {
         const dx = r.x1 > br.x2 ? r.x1 - br.x2 : br.x1 > r.x2 ? br.x1 - r.x2 : 0;
@@ -195,7 +195,7 @@ export function mergeLineRects(rawPdfRects: number[][]): number[][] {
 
   for (const b of buckets) {
     const lineRects = b.rects.slice().sort((a, c) => a.x1 - c.x1);
-    const maxWordGap = Math.max(12, b.coreH * 1.35);
+    const maxWordGap = Math.max(15, Math.min(24, b.coreH * 1.6));
 
     let segX1 = lineRects[0].x1;
     let segX2 = lineRects[0].x2;

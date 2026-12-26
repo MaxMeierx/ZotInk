@@ -190,3 +190,36 @@ test('引用必须来自已发送材料，重复引文不误定位，数值冲�
   assert.equal(result.content.match(/出处未匹配/g).length, 3);
   assert.equal(locate(pages[0].lines, 'sample queries'), undefined);
 });
+
+test('导出到笔记前彻底清理出处未匹配、孤立角标与原始引文标签', () => {
+  const dirty = [
+    '本文方法提升了 3.2% 〔1〕〔出处未匹配〕。',
+    '如图 3 所示（〔出处未匹配〕），模型收敛更快 [[3.2|converges faster]] (〔1〕, 〔2〕)。',
+    '详见参考文献 [12] 和公式 [[IMG]]。',
+    '  - 列表项一 〔1〕',
+    '    - 嵌套子项 〔出处未匹配〕',
+  ].join('\n');
+  const cleaned = agent.cleanAiContentForNote(dirty);
+  assert.equal(
+    cleaned,
+    [
+      '本文方法提升了 3.2%。',
+      '如图 3 所示，模型收敛更快。',
+      '详见参考文献 [12] 和公式。',
+      '  - 列表项一',
+      '    - 嵌套子项',
+    ].join('\n'),
+  );
+});
+
+test('底层 fetch 忽略 AbortSignal 时（模拟安卓 CapacitorHttp），停止键仍能立即中断', async () => {
+  const { r } = setup();
+  const ctrl = new AbortController();
+  r.signal = ctrl.signal;
+  r.user = { role: 'user', content: '什么是 ROC 曲线？' };
+  globalThis.fetch = () => new Promise(() => {});
+  setTimeout(() => ctrl.abort(), 30);
+  const start = Date.now();
+  await assert.rejects(agent.runReadingAgent(r), { name: 'AbortError' });
+  assert(Date.now() - start < 500, 'abort should reject immediately without waiting for fetch');
+});

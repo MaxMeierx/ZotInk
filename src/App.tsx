@@ -756,19 +756,27 @@ export function App() {
           )}
 
           {/* Resizable Right Assistant Drawer (AI / 翻译 / 图表 / 笔记 / 条目) */}
-          {rightPanelOpen && (
-            <div
-              className="fixed inset-y-0 right-0 z-30 shadow-2xl md:relative md:inset-auto md:z-auto md:shadow-none shrink-0 h-full"
-              style={{
-                width: `${Math.max(
-                  260,
-                  Math.min(
-                    rightPanelWidth,
-                    typeof window !== 'undefined' ? window.innerWidth - 28 : rightPanelWidth,
-                  ),
-                )}px`,
-              }}
-            >
+          {/* Keep mounted while hidden so collapsing the drawer preserves tab state & avoids re-triggering translations */}
+          <div
+            className={
+              rightPanelOpen
+                ? 'fixed inset-y-0 right-0 z-30 shadow-2xl md:relative md:inset-auto md:z-auto md:shadow-none shrink-0 h-full'
+                : 'hidden'
+            }
+            style={
+              rightPanelOpen
+                ? {
+                    width: `${Math.max(
+                      260,
+                      Math.min(
+                        rightPanelWidth,
+                        typeof window !== 'undefined' ? window.innerWidth - 28 : rightPanelWidth,
+                      ),
+                    )}px`,
+                  }
+                : undefined
+            }
+          >
               {/* Draggable Left-Edge Resize Handle (Supports Touch, Stylus & Mouse) */}
               <div
                 title="左右拖动调整右侧边栏宽度"
@@ -877,11 +885,12 @@ export function App() {
                 latestSelectionQuote={latestSelectionQuote}
                 onClearLatestSelectionQuote={() => setLatestSelectionQuote(null)}
                 dockedSelection={dockedSelection}
+                onClearDockedSelection={() => setDockedSelection(null)}
                 dockedScreenshot={dockedScreenshot}
+                onClearDockedScreenshot={() => setDockedScreenshot(null)}
                 onOpenSettings={(tab) => openSettingsModal(tab || 'zotero')}
               />
             </div>
-          )}
         </div>
       )}
 

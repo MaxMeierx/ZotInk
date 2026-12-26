@@ -915,6 +915,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="space-y-3 text-xs">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-semibold text-slate-700">
+                        划词触发翻译 / 弹窗间隔时间
+                      </label>
+                      <span className="rounded-md bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-700">
+                        {((draft.translator.selectionTranslateDelayMs ?? 1000) / 1000).toFixed(1)} 秒
+                        （{draft.translator.selectionTranslateDelayMs ?? 1000} ms）
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={200}
+                      max={3000}
+                      step={100}
+                      value={draft.translator.selectionTranslateDelayMs ?? 1000}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          translator: {
+                            ...draft.translator,
+                            selectionTranslateDelayMs: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-blue-600 cursor-pointer"
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[300, 600, 1000, 1500, 2000].map((ms) => {
+                        const active = (draft.translator.selectionTranslateDelayMs ?? 1000) === ms;
+                        return (
+                          <button
+                            key={ms}
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                translator: {
+                                  ...draft.translator,
+                                  selectionTranslateDelayMs: ms,
+                                },
+                              })
+                            }
+                            className={`rounded-lg border px-2 py-0.5 text-[11px] transition ${
+                              active
+                                ? 'border-blue-500 bg-blue-600 text-white font-medium'
+                                : 'border-slate-200 bg-white text-slate-600 hover:border-blue-300'
+                            }`}
+                          >
+                            {(ms / 1000).toFixed(1)}s
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      选中文段停止拖动后等待该时长再触发翻译及浮动弹窗（展开右侧「翻译」栏时仅更新侧栏，不会弹窗）。平板上若常需微调选区水滴，可适当调大。
+                    </p>
+                  </div>
+
                   <div>
                     <label className="text-[11px] font-medium text-slate-500">默认翻译引擎</label>
                     <select

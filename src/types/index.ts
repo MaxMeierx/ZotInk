@@ -27,6 +27,8 @@ export type TranslatorEngine =
 export interface TranslatorSettings {
   engine: TranslatorEngine;
   autoTranslateOnSelect: boolean;
+  /** Idle delay (ms) after selecting text before triggering translation & floating popup */
+  selectionTranslateDelayMs: number;
   targetLang: string;
   niutransKey: string;
   deeplKey: string;
@@ -305,6 +307,14 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface ChatSession {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface BilingualParagraph {
   id: string;
   pageIndex: number;
@@ -382,6 +392,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   translator: {
     engine: 'bing',
     autoTranslateOnSelect: true,
+    selectionTranslateDelayMs: 1000,
     targetLang: 'zh-CN',
     niutransKey: '',
     deeplKey: '',

@@ -4,6 +4,7 @@ import {
   type AppSettings,
   type BilingualParagraph,
   type ChatMessage,
+  type ChatSession,
   type JournalRankInfo,
   type PaperAnnotation,
   type PaperNote,
@@ -30,6 +31,13 @@ interface TextAttachmentRecord {
 interface ChatRecord {
   paperKey: string;
   messages: ChatMessage[];
+  updatedAt: number;
+}
+
+interface ChatSessionStoreRecord {
+  historyKey: string;
+  activeSessionId: string;
+  sessions: ChatSession[];
   updatedAt: number;
 }
 
@@ -77,6 +85,10 @@ interface ZotInkDB extends DBSchema {
     key: string;
     value: ChatRecord;
   };
+  chatSessions: {
+    key: string;
+    value: ChatSessionStoreRecord;
+  };
   translations: {
     key: string;
     value: TranslationRecord;
@@ -105,7 +117,7 @@ let dbPromise: Promise<IDBPDatabase<ZotInkDB>> | null = null;
 
 export function getDb(): Promise<IDBPDatabase<ZotInkDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<ZotInkDB>('zotink-reader-db', 4, {
+    dbPromise = openDB<ZotInkDB>('zotink-reader-db', 5, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('readingIndexes')) db.createObjectStore('readingIndexes');
         if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings');
@@ -130,6 +142,9 @@ export function getDb(): Promise<IDBPDatabase<ZotInkDB>> {
         }
         if (!db.objectStoreNames.contains('chats')) {
           db.createObjectStore('chats', { keyPath: 'paperKey' });
+        }
+        if (!db.objectStoreNames.contains('chatSessions')) {
+          db.createObjectStore('chatSessions', { keyPath: 'historyKey' });
         }
         if (!db.objectStoreNames.contains('translations')) {
           const transStore = db.createObjectStore('translations', { keyPath: 'cacheKey' });
@@ -192,11 +207,21 @@ export async function loadSettings(): Promise<AppSettings> {
     }
   }
 
+  const rawDelay = Number(saved.translator?.selectionTranslateDelayMs);
+  const safeDelay =
+    Number.isFinite(rawDelay) && rawDelay >= 150 && rawDelay <= 5000
+      ? Math.round(rawDelay)
+      : DEFAULT_SETTINGS.translator.selectionTranslateDelayMs;
+
   return {
     zotero: { ...DEFAULT_SETTINGS.zotero, ...saved.zotero },
     webdav: { ...DEFAULT_SETTINGS.webdav, ...saved.webdav },
     easyscholar: { ...DEFAULT_SETTINGS.easyscholar, ...saved.easyscholar },
-    translator: { ...DEFAULT_SETTINGS.translator, ...saved.translator },
+    translator: {
+      ...DEFAULT_SETTINGS.translator,
+      ...saved.translator,
+      selectionTranslateDelayMs: safeDelay,
+    },
     ai: mergedAi,
     reader: {
       ...DEFAULT_SETTINGS.reader,
@@ -325,6 +350,80 @@ export async function saveChatHistory(paperKey: string, messages: ChatMessage[])
   await db.put('chats', {
     paperKey,
     messages,
+    updatedAt: Date.now(),
+  });
+}
+
+export function createEmptyChatSession(title = '新对话'): ChatSession {
+  const now = Date.now();
+  return {
+    id: `sess_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    title,
+    messages: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function deriveSessionTitle(messages: ChatMessage[], fallback = '新对话'): string {
+  const firstUser = messages.find((m) => m.role === 'user');
+  if (!firstUser) return fallback;
+  const raw = (firstUser.content || firstUser.quote || firstUser.image?.label || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return fallback;
+  return raw.length > 18 ? `${raw.slice(0, 18)}…` : raw;
+}
+
+export async function getChatSessions(
+  historyKey: string,
+): Promise<{ sessions: ChatSession[]; activeSessionId: string }> {
+  const db = await getDb();
+  const existing = await db.get('chatSessions', historyKey);
+  if (existing && Array.isArray(existing.sessions) && existing.sessions.length > 0) {
+    const validActive = existing.sessions.some((s) => s.id === existing.activeSessionId)
+      ? existing.activeSessionId
+      : existing.sessions[0].id;
+    return { sessions: existing.sessions, activeSessionId: validActive };
+  }
+
+  // Smoothly migrate previous single-thread chat history for this PDF version into Session 1
+  const legacy = await db.get('chats', historyKey);
+  if (legacy && Array.isArray(legacy.messages) && legacy.messages.length > 0) {
+    const migrated: ChatSession = {
+      id: `sess_migrated_${legacy.updatedAt || Date.now()}`,
+      title: deriveSessionTitle(legacy.messages, '默认对话'),
+      messages: legacy.messages,
+      createdAt: legacy.messages[0]?.createdAt || legacy.updatedAt || Date.now(),
+      updatedAt: legacy.updatedAt || Date.now(),
+    };
+    await db.put('chatSessions', {
+      historyKey,
+      activeSessionId: migrated.id,
+      sessions: [migrated],
+      updatedAt: Date.now(),
+    });
+    return { sessions: [migrated], activeSessionId: migrated.id };
+  }
+
+  const fresh = createEmptyChatSession('新对话');
+  return { sessions: [fresh], activeSessionId: fresh.id };
+}
+
+export async function saveChatSessions(
+  historyKey: string,
+  sessions: ChatSession[],
+  activeSessionId: string,
+): Promise<void> {
+  const db = await getDb();
+  const safeSessions = sessions.length > 0 ? sessions : [createEmptyChatSession('新对话')];
+  const validActive = safeSessions.some((s) => s.id === activeSessionId)
+    ? activeSessionId
+    : safeSessions[0].id;
+  await db.put('chatSessions', {
+    historyKey,
+    activeSessionId: validActive,
+    sessions: safeSessions,
     updatedAt: Date.now(),
   });
 }

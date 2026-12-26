@@ -151,6 +151,31 @@ function checkValues(claim: string, quote: string) {
   }
 }
 
+export function cleanAiContentForNote(text: string): string {
+  const marker = '(?:〔(?:出处未匹配|\\s*\\d+\\s*)〕|\\[\\[[^\\]\\n]+\\]\\])';
+  const wrappedRe = new RegExp(
+    `[(（]\\s*(?:${marker}\\s*[,，、;；]?\\s*)+[)）]`,
+    'g',
+  );
+  const bareRe = new RegExp(marker, 'g');
+  return (text || '')
+    .replace(wrappedRe, '')
+    .replace(bareRe, '')
+    .split('\n')
+    .map((line) => {
+      const m = line.match(/^(\s*)(.*)$/);
+      const indent = m ? m[1] : '';
+      const body = (m ? m[2] : line)
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/[ \t]+([，。；：！？、）》」.,;:!?)\]])/g, '$1')
+        .replace(/[ \t]+$/g, '');
+      return indent + body;
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function verifyAnswer(text: string, blocks: Block[], pages: ReadingPage[], image?: ReadingImage) {
   const byId = new Map(blocks.map((b) => [b.id, b]));
   const sources: ReadingCitation[] = [];
@@ -567,7 +592,9 @@ export async function runReadingAgent(r: ReadingRequest) {
         ...options,
         maxTokens: output,
         reasoningEffort: r.reasoningEffort,
-        onReasoningDelta: r.reasoning,
+        onReasoningDelta: (s) => {
+          if (!signal.aborted) r.reasoning(s);
+        },
       },
     );
   };

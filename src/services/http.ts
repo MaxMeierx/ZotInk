@@ -19,24 +19,67 @@ export function isNativeApp(): boolean {
   }
 }
 
+export function createAbortError(): Error {
+  try {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  } catch {
+    const err = new Error('The operation was aborted.');
+    err.name = 'AbortError';
+    return err;
+  }
+}
+
+/**
+ * Ensures an async operation immediately rejects with AbortError when `signal` aborts.
+ * Critical on Android CapacitorHttp where native patched `fetch` does not honor AbortSignal.
+ */
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Unified fetch wrapper:
  * - In packaged Capacitor Android APK: uses native CapacitorHttp (no CORS).
  * - In desktop/tablet browser dev preview: optionally routes through Vite's /__proxy.
  */
 export async function smartFetch(url: string, options: ProxyFetchOptions = {}): Promise<Response> {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
   const method = (options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = { ...(options.headers || {}) };
 
   const shouldProxy = Boolean(options.useProxy) && !isNativeApp();
 
   if (!shouldProxy) {
-    return fetch(url, {
-      method,
-      headers,
-      body: options.body,
-      signal: options.signal,
-    });
+    return raceWithAbort(
+      fetch(url, {
+        method,
+        headers,
+        body: options.body,
+        signal: options.signal,
+      }),
+      options.signal,
+    );
   }
 
   const proxyUrl = `/__proxy?target=${encodeURIComponent(url)}`;
@@ -48,12 +91,15 @@ export async function smartFetch(url: string, options: ProxyFetchOptions = {}): 
     transportMethod = 'POST';
   }
 
-  return fetch(proxyUrl, {
-    method: transportMethod,
-    headers,
-    body: options.body,
-    signal: options.signal,
-  });
+  return raceWithAbort(
+    fetch(proxyUrl, {
+      method: transportMethod,
+      headers,
+      body: options.body,
+      signal: options.signal,
+    }),
+    options.signal,
+  );
 }
 
 export function utf8ToBase64(str: string): string {

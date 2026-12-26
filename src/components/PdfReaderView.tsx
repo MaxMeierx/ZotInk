@@ -992,10 +992,9 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
 
   const openScreenshotTranslator = useCallback(
     (pageNumber: number, imageUrl: string, extractedText = '') => {
-      // Always feed latest screenshot into docked Translate tab state
-      onDockedScreenshot?.({ pageNumber, imageUrl, extractedText });
-      // If right-side Translate tab is currently displayed, show there directly without modal popup!
+      // If right-side Translate tab is currently displayed, route ONLY there without modal popup
       if (translateTabDocked) {
+        onDockedScreenshot?.({ pageNumber, imageUrl, extractedText });
         showToast(`第 ${pageNumber} 页截图已发送至右侧「翻译」栏`);
         return;
       }
@@ -1799,7 +1798,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                 <div className="text-[10px] text-slate-500 mt-0.5">
                   {translateTabDocked
                     ? '当前右侧「翻译」栏已打开，默认免弹窗'
-                    : '开启后划词静置 1 秒弹窗翻译'}
+                    : `开启后划词静置 ${((settings.translator.selectionTranslateDelayMs ?? 1000) / 1000).toFixed(1)} 秒弹窗翻译`}
                 </div>
               </div>
               <input
@@ -2630,6 +2629,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                     onSelectAnnotation={openAnnotationEditor}
                     onTextSelected={handleTextSelected}
                     onSelectionContextChange={onSelectionContextChange}
+                    selectionTranslateDelayMs={settings.translator.selectionTranslateDelayMs ?? 1000}
                     onPenDrawingChange={(drawing) => {
                       penDrawingRef.current = drawing;
                     }}

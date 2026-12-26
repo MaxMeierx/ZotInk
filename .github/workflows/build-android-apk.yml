@@ -42,16 +42,8 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Patch AndroidManifest for large PDF heap and LAN HTTP WebDAV/Ollama
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
-          txt = manifest.read_text(encoding="utf-8")
-          if 'android:usesCleartextTraffic' not in txt:
-              txt = txt.replace('<application', '<application android:usesCleartextTraffic="true" android:largeHeap="true"', 1)
-          manifest.write_text(txt, encoding="utf-8")
-          PY
+      - name: Patch AndroidManifest, styles, and MainActivity for immersive fullscreen & LAN HTTP
+        run: node scripts/patch-android-project.mjs android
 
       - name: Build Debug APK
         run: |

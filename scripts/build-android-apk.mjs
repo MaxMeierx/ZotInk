@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { patchAndroidAppProject } from './patch-android-project.mjs';
 
 const isWin = process.platform === 'win32';
 const rootDir = process.cwd();
@@ -269,18 +270,8 @@ function patchAndroidConfig(sdkDir) {
     fs.writeFileSync(wrapperPath, wrap, 'utf8');
   }
 
-  // 5. AndroidManifest.xml (cleartext HTTP for LAN WebDAV/Ollama + largeHeap for big PDFs)
-  const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
-  if (fs.existsSync(manifestPath)) {
-    let manifest = fs.readFileSync(manifestPath, 'utf8');
-    if (!manifest.includes('android:usesCleartextTraffic')) {
-      manifest = manifest.replace(
-        '<application',
-        '<application\n        android:usesCleartextTraffic="true"\n        android:largeHeap="true"',
-      );
-      fs.writeFileSync(manifestPath, manifest, 'utf8');
-    }
-  }
+  // 5. AndroidManifest.xml + styles.xml + MainActivity.java (cleartext HTTP, largeHeap, immersive fullscreen)
+  patchAndroidAppProject(androidDir);
 }
 
 async function main() {

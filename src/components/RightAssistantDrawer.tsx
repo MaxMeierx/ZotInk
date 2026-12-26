@@ -1,5 +1,10 @@
 import { ReadingIndex, documentVersion } from '../services/readingIndex';
-import { DEEP_READ, runReadingAgent, verifyAnswer } from '../services/readingAgent';
+import {
+  DEEP_READ,
+  cleanAiContentForNote,
+  runReadingAgent,
+  verifyAnswer,
+} from '../services/readingAgent';
 import type { ReadingScope, ReadingImage } from '../types';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
@@ -29,12 +34,14 @@ import {
   Loader2,
   Lock,
   MapPin,
+  MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
   NotebookPen,
   Paperclip,
   Plus,
   Send,
+  Settings,
   Sparkles,
   Square,
   Trash2,
@@ -47,6 +54,7 @@ import {
   ZOTERO_COLORS,
   type AppSettings,
   type ChatMessage,
+  type ChatSession,
   type FigureKind,
   type JournalBadge,
   type JournalRankInfo,
@@ -57,12 +65,15 @@ import {
   type ZoteroItem,
 } from '../types';
 import {
+  createEmptyChatSession,
   deleteCustomFigure,
+  deriveSessionTitle,
   getChatHistory,
+  getChatSessions,
   getCustomFiguresByAttachment,
   getNotesByParent,
   putNote,
-  saveChatHistory,
+  saveChatSessions,
 } from '../services/db';
 import { LiveMarkdownEditor } from './LiveMarkdownEditor';
 import {
@@ -140,7 +151,9 @@ interface RightAssistantDrawerProps {
   latestSelectionQuote?: { text: string; pageIndex: number } | null;
   onClearLatestSelectionQuote?: () => void;
   dockedSelection?: DockedSelectionRequest | null;
+  onClearDockedSelection?: () => void;
   dockedScreenshot?: DockedScreenshotRequest | null;
+  onClearDockedScreenshot?: () => void;
   onOpenSettings: (initialTab?: SettingsTab) => void;
 }
 
@@ -183,6 +196,21 @@ function parseAiNoteDirective(rawText: string): {
     // ignore malformed block
   }
   return { cleanDisplay: rawText, directive: null };
+}
+
+function formatSessionTime(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `${hh}:${mm}`;
+  }
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
 }
 
 function renderSafeMarkdown(md: string): string {
@@ -272,12 +300,24 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   latestSelectionQuote,
   onClearLatestSelectionQuote,
   dockedSelection,
+  onClearDockedSelection,
   dockedScreenshot,
+  onClearDockedScreenshot,
   onOpenSettings,
 }) => {
-  // === 1. AI Chat State (Multi-Provider, Multi-Model, Thinking Effort, Source Trace) ===
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // === 1. AI Chat State (Multi-Session, Multi-Provider, Multi-Model, Thinking Effort, Source Trace) ===
+  const [sessions, setSessions] = useState<ChatSession[]>(() => [createEmptyChatSession('新对话')]);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [aiMenuOpen, setAiMenuOpen] = useState<'none' | 'sessions' | 'model' | 'more'>('none');
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameSessionDraft, setRenameSessionDraft] = useState('');
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || sessions[0] || null,
+    [sessions, activeSessionId],
+  );
+  const messages = activeSession?.messages || [];
   const [chatInput, setChatInput] = useState('');
+  const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const [attachedQuote, setAttachedQuote] = useState<{ text: string; pageIndex: number } | null>(null);
   const [includeSelectionContext, setIncludeSelectionContext] = useState(false);
   const [scope, setScope] = useState<ReadingScope>('auto');
@@ -320,7 +360,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   const [streamingChat, setStreamingChat] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const stopChatRef = useRef<(() => void) | null>(null);
   const chatBottomRef = useRef<HTMLDivElement>(null);
+  const lastHandledSelectionNonceRef = useRef<number>(0);
+  const lastHandledShotNonceRef = useRef<number>(0);
 
   // Sync default AI selection when settings change
   useEffect(() => {
@@ -514,20 +557,25 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     }
   };
 
-  // Sync incoming PDF text selection into the docked Translate tab
+  // Sync incoming PDF text selection into the docked Translate tab (consume once per nonce)
   useEffect(() => {
-    if (!dockedSelection) return;
+    if (!dockedSelection || dockedSelection.nonce === lastHandledSelectionNonceRef.current) return;
+    lastHandledSelectionNonceRef.current = dockedSelection.nonce;
+    onClearDockedSelection?.();
     setTransSourceText(dockedSelection.text);
     setTransSourcePage(dockedSelection.pageIndex);
     setTransSourceRects(dockedSelection.rects);
     if (activeTab === 'translate') {
       void runDockedWordTranslate(dockedSelection.text, false);
     }
-  }, [dockedSelection]);
+  }, [dockedSelection, activeTab, onClearDockedSelection]);
 
-  // Sync incoming PDF screenshot capture into the docked Translate tab
+  // Sync incoming PDF screenshot capture into the docked Translate tab (consume once per nonce)
   useEffect(() => {
-    if (!dockedScreenshot || activeTab !== 'translate') return;
+    if (!dockedScreenshot || dockedScreenshot.nonce === lastHandledShotNonceRef.current) return;
+    lastHandledShotNonceRef.current = dockedScreenshot.nonce;
+    onClearDockedScreenshot?.();
+    if (activeTab !== 'translate') return;
     const vlList = getVerifiedVisionModels(settings.ai);
     const defaultVlKey = vlList[0] ? `${vlList[0].provider.id}::${vlList[0].model}` : '';
     const defaultMode: 'plugin' | 'vision' =
@@ -545,7 +593,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       },
       defaultMode,
     );
-  }, [dockedScreenshot]);
+  }, [dockedScreenshot, activeTab, onClearDockedScreenshot]);
 
   // === 2. Figures / Tables / Excerpts / Custom Clips State ===
   const [autoFigures, setAutoFigures] = useState<PdfFigureItem[]>([]);
@@ -586,21 +634,153 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     });
   }, [figures, figureFilter]);
 
+  const applySessionMessages = (
+    targetSessionId: string,
+    nextMessages: ChatMessage[],
+    persist: boolean,
+  ) => {
+    setSessions((prev) => {
+      const now = Date.now();
+      const updated = prev.map((s) => {
+        if (s.id !== targetSessionId) return s;
+        const shouldAutoTitle =
+          (s.title === '新对话' || s.title === '默认对话') &&
+          nextMessages.some((m) => m.role === 'user');
+        return {
+          ...s,
+          title: shouldAutoTitle ? deriveSessionTitle(nextMessages, s.title) : s.title,
+          messages: nextMessages,
+          updatedAt: now,
+        };
+      });
+      if (persist && historyKey) {
+        void saveChatSessions(historyKey, updated, targetSessionId).catch(() => {
+          setChatError('回答已生成，但本地保存失败。');
+        });
+      }
+      return updated;
+    });
+  };
+
+  const handleCreateSession = () => {
+    if (streamingChat || !historyReady) return;
+    // Reuse current session if it is already empty
+    if (activeSession && activeSession.messages.length === 0) {
+      setAiMenuOpen('none');
+      setChatError(null);
+      setScope('auto');
+      chatInputRef.current?.focus();
+      return;
+    }
+    const fresh = createEmptyChatSession('新对话');
+    const nextSessions = [fresh, ...sessions];
+    setSessions(nextSessions);
+    setActiveSessionId(fresh.id);
+    setAiMenuOpen('none');
+    setRenamingSessionId(null);
+    setChatError(null);
+    setScope('auto');
+    setImage(undefined);
+    setIncludeSelectionContext(false);
+    if (historyKey) {
+      void saveChatSessions(historyKey, nextSessions, fresh.id).catch(() => {});
+    }
+    window.setTimeout(() => chatInputRef.current?.focus(), 0);
+  };
+
+  const handleSelectSession = (sessionId: string) => {
+    if (streamingChat || sessionId === activeSession?.id) {
+      setAiMenuOpen('none');
+      return;
+    }
+    setActiveSessionId(sessionId);
+    setAiMenuOpen('none');
+    setRenamingSessionId(null);
+    setChatError(null);
+    setScope('auto');
+    if (historyKey) {
+      void saveChatSessions(historyKey, sessions, sessionId).catch(() => {});
+    }
+  };
+
+  const handleCommitRenameSession = (sessionId: string) => {
+    const trimmed = renameSessionDraft.trim();
+    setRenamingSessionId(null);
+    if (!trimmed) return;
+    const nextSessions = sessions.map((s) =>
+      s.id === sessionId ? { ...s, title: trimmed.slice(0, 32) } : s,
+    );
+    setSessions(nextSessions);
+    if (historyKey) {
+      void saveChatSessions(historyKey, nextSessions, activeSession?.id || sessionId).catch(
+        () => {},
+      );
+    }
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    if (streamingChat) return;
+    const remaining = sessions.filter((s) => s.id !== sessionId);
+    const nextSessions = remaining.length > 0 ? remaining : [createEmptyChatSession('新对话')];
+    const nextActiveId =
+      activeSession?.id === sessionId ? nextSessions[0].id : activeSession?.id || nextSessions[0].id;
+    setSessions(nextSessions);
+    setActiveSessionId(nextActiveId);
+    setRenamingSessionId(null);
+    setChatError(null);
+    if (historyKey) {
+      void saveChatSessions(historyKey, nextSessions, nextActiveId).catch(() => {});
+    }
+  };
+
+  const handleClearCurrentSession = () => {
+    if (streamingChat || !activeSession) return;
+    setAiMenuOpen('none');
+    const nextSessions = sessions.map((s) =>
+      s.id === activeSession.id
+        ? { ...s, title: '新对话', messages: [], updatedAt: Date.now() }
+        : s,
+    );
+    setSessions(nextSessions);
+    setChatError(null);
+    setScope('auto');
+    if (historyKey) {
+      void saveChatSessions(historyKey, nextSessions, activeSession.id).catch(() => {});
+    }
+  };
+
+  const handleStopChat = () => {
+    if (stopChatRef.current) {
+      stopChatRef.current();
+      return;
+    }
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setProgress('');
+    setStreamingChat(false);
+    setChatError('已停止生成');
+  };
+
   useEffect(() => {
     if (!index) return;
     let active = true;
     const controller = new AbortController();
     setHistoryReady(false);
-    setMessages([]);
+    setAiMenuOpen('none');
+    setRenamingSessionId(null);
+    const placeholder = createEmptyChatSession('新对话');
+    setSessions([placeholder]);
+    setActiveSessionId(placeholder.id);
     void getChatHistory(paper.key)
       .then((h) => {
         if (active) setLegacyChat(h);
       })
       .catch(() => {});
-    getChatHistory(historyKey)
-      .then((history) => {
+    getChatSessions(historyKey)
+      .then((data) => {
         if (active) {
-          setMessages(history);
+          setSessions(data.sessions);
+          setActiveSessionId(data.activeSessionId);
           setHistoryReady(true);
         }
       })
@@ -615,6 +795,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       window.clearTimeout(timer);
       controller.abort();
       chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      stopChatRef.current = null;
+      setStreamingChat(false);
+      setProgress('');
     };
   }, [index, historyKey]);
 
@@ -724,6 +908,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       if (!directive.title) target = aiOwnedNotes[0];
     }
 
+    const cleanedDirectiveContent = cleanAiContentForNote(directive.content);
     let savedNote: PaperNote;
     let verb = '';
     if (!target || directive.action === 'create') {
@@ -732,7 +917,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         id: `ai_note_${Date.now()}`,
         parentItemKey: paper.key,
         title,
-        markdown: `# ${title}\n\n${directive.content}`,
+        markdown: `# ${title}\n\n${cleanedDirectiveContent}`,
         html: '',
         authorType: 'ai',
         syncStatus: 'pending_create',
@@ -744,7 +929,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         ...target,
         authorType: 'ai',
         title: directive.title || target.title,
-        markdown: directive.content,
+        markdown: cleanedDirectiveContent,
         syncStatus: target.zoteroKey ? 'pending_update' : 'pending_create',
         updatedAt: Date.now(),
       };
@@ -753,7 +938,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       savedNote = {
         ...target,
         authorType: 'ai',
-        markdown: `${target.markdown.trimEnd()}\n\n${directive.content}`,
+        markdown: `${target.markdown.trimEnd()}\n\n${cleanedDirectiveContent}`,
         syncStatus: target.zoteroKey ? 'pending_update' : 'pending_create',
         updatedAt: Date.now(),
       };
@@ -770,18 +955,21 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   };
 
   const handleSendChat = async (overridePrompt?: string, forceScope?: ReadingScope) => {
-    if (!index || !historyReady || chatAbortRef.current) return;
+    if (!index || !historyReady || chatAbortRef.current || !activeSession) return;
     const question = (overridePrompt ?? chatInput).trim();
     const activeQuote = !overridePrompt && includeSelectionContext ? attachedQuote : null;
     const attachment = overridePrompt ? undefined : image;
     if (!question && !activeQuote && !attachment) return;
+    const targetSessionId = activeSession.id;
+    const baseMessages = activeSession.messages;
     if (
       (forceScope || scope) === 'full' &&
       question === DEEP_READ &&
-      messages.some((m) => m.deepRead) &&
-      !window.confirm('已有精读记录。重新生成会再次发送论文，继续吗？')
+      baseMessages.some((m) => m.deepRead) &&
+      !window.confirm('当前会话已有精读记录。重新生成会再次发送论文，继续吗？')
     )
       return;
+    setAiMenuOpen('none');
     const id = Date.now();
     const user: ChatMessage = {
       id: 'u' + id,
@@ -795,8 +983,38 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     const ctrl = new AbortController();
     chatAbortRef.current = ctrl;
     const draft: ChatMessage = { id: 'a' + id, role: 'assistant', content: '', createdAt: id };
-    const update = () => {
-      if (!ctrl.signal.aborted) setMessages([...messages, user, { ...draft }]);
+    const update = (persist = false) => {
+      if (!ctrl.signal.aborted && chatAbortRef.current === ctrl) {
+        applySessionMessages(targetSessionId, [...baseMessages, user, { ...draft }], persist);
+      }
+    };
+    stopChatRef.current = () => {
+      if (chatAbortRef.current !== ctrl) return;
+      chatAbortRef.current = null;
+      stopChatRef.current = null;
+      ctrl.abort();
+      setProgress('');
+      setStreamingChat(false);
+      const partial = draft.content.trim();
+      if (partial) {
+        const cleanedPartial = draft.content.replace(/\[\[[^\]\n]*$/, '').trimEnd();
+        const stoppedDraft: ChatMessage = {
+          ...draft,
+          content: cleanedPartial || partial,
+          materials: '已手动停止生成',
+        };
+        applySessionMessages(targetSessionId, [...baseMessages, user, stoppedDraft], true);
+        if (!overridePrompt) {
+          setChatInput('');
+          setImage(undefined);
+          setIncludeSelectionContext(false);
+        }
+        setScope('auto');
+        setChatError(null);
+      } else {
+        applySessionMessages(targetSessionId, baseMessages, false);
+        setChatError('已停止生成');
+      }
     };
     update();
     setChatError(null);
@@ -823,7 +1041,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         scope: forceScope || scope,
         page: readingProgress?.currentPage || 1,
         user,
-        history: messages,
+        history: baseMessages,
         reasoningEffort,
         trace: sourceTraceEnabled,
         notesInstruction: writeNote
@@ -831,7 +1049,9 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
             noteNames.join('、')
           : '',
         signal: ctrl.signal,
-        progress: setProgress,
+        progress: (s) => {
+          if (!ctrl.signal.aborted && chatAbortRef.current === ctrl) setProgress(s);
+        },
         confirm: (msg) => window.confirm(msg),
         delta: (chunk) => {
           draft.content += chunk;
@@ -843,6 +1063,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         },
       });
       ctrl.signal.throwIfAborted();
+      if (chatAbortRef.current !== ctrl) return;
       const parsed = writeNote
         ? parseAiNoteDirective(result.result.content)
         : { cleanDisplay: result.result.content, directive: null };
@@ -851,6 +1072,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         draft.aiNoteActionSummary = await executeSandboxedAiNoteDirective(parsed.directive);
       }
       ctrl.signal.throwIfAborted();
+      if (chatAbortRef.current !== ctrl) return;
       if (result.image) user.image = result.image;
       Object.assign(draft, checked, {
         modelLabel: result.modelLabel,
@@ -858,19 +1080,16 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         materials: result.materials,
         deepRead: result.deepRead,
       });
-      update();
+      update(true);
       if (!overridePrompt) {
         setChatInput('');
         setImage(undefined);
         setIncludeSelectionContext(false);
       }
       setScope('auto');
-      await saveChatHistory(historyKey, [...messages, user, draft]).catch(() =>
-        setChatError('回答已生成，但本地保存失败。'),
-      );
     } catch (err) {
       if (chatAbortRef.current === ctrl) {
-        setMessages(messages);
+        applySessionMessages(targetSessionId, baseMessages, false);
         setChatError(
           ctrl.signal.aborted ? '已停止生成' : err instanceof Error ? err.message : '问答失败',
         );
@@ -878,6 +1097,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     } finally {
       if (chatAbortRef.current === ctrl) {
         chatAbortRef.current = null;
+        stopChatRef.current = null;
         setProgress('');
         setStreamingChat(false);
       }
@@ -1055,105 +1275,416 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
         </button>
       </div>
 
-      {/* === TAB 1: AI CHAT (Multi-Model, Thinking Effort, Source Trace, AI Notes) === */}
+      {/* === TAB 1: AI CHAT (Multi-Session, Multi-Model, Thinking Effort, Source Trace, AI Notes) === */}
       {activeTab === 'ai' && (
-        <div className="flex flex-1 flex-col overflow-hidden">
-          {/* Compact AI Controls Row 1: Model Picker + Thinking Effort */}
-          <div className="flex items-center gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2.5 py-1.5 text-[11px]">
-            <select
-              value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
-              onChange={(e) => {
-                if (!e.target.value) return;
-                const [pid, ...rest] = e.target.value.split('::');
-                setSelectedProviderId(pid);
-                setSelectedModel(rest.join('::'));
+        <div
+          className="flex flex-1 flex-col overflow-hidden"
+          onClick={() => {
+            if (aiMenuOpen !== 'none') {
+              setAiMenuOpen('none');
+              setRenamingSessionId(null);
+            }
+          }}
+        >
+          {/* Row 1: Compact Session Switcher + New Session + More Preferences */}
+          <div className="relative flex items-center gap-1.5 border-b border-slate-100 bg-slate-50/80 px-2.5 py-1.5 text-[11px]">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAiMenuOpen((cur) => (cur === 'sessions' ? 'none' : 'sessions'));
+                setRenamingSessionId(null);
               }}
-              className="flex-1 min-w-0 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
-              title="切换当前对话使用的 AI 供应商与模型"
+              className={`flex flex-1 min-w-0 items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left transition ${
+                aiMenuOpen === 'sessions'
+                  ? 'border-blue-400 bg-blue-50/70 text-blue-800'
+                  : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+              }`}
+              title="切换或管理本篇论文的 AI 对话会话"
             >
-              {settings.ai.providers.every((p) => p.models.length === 0) ? (
-                <option value="">未配置 AI 模型（请点管理模型）</option>
-              ) : (
-                settings.ai.providers.map((p) =>
-                  p.models.length > 0 ? (
-                    <optgroup key={p.id} label={p.name}>
-                      {p.models.map((m) => (
-                        <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
-                          {m} ({p.name})
-                        </option>
-                      ))}
-                    </optgroup>
-                  ) : null,
-                )
-              )}
-            </select>
+              <span className="flex min-w-0 items-center gap-1.5">
+                <MessageSquare className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+                <span className="truncate font-medium">{activeSession?.title || '新对话'}</span>
+                {messages.length > 0 && (
+                  <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] text-slate-500">
+                    {Math.ceil(messages.length / 2)}
+                  </span>
+                )}
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
+                  aiMenuOpen === 'sessions' ? 'rotate-180 text-blue-600' : ''
+                }`}
+              />
+            </button>
 
-            <div className="flex items-center gap-1 shrink-0 rounded-lg border border-slate-200 bg-white px-1.5 py-1">
-              <Brain className="h-3 w-3 text-violet-600" />
-              <select
-                value={reasoningEffort}
-                onChange={(e) => setReasoningEffort(e.target.value as ReasoningEffort)}
-                className="bg-transparent text-[11px] text-slate-700 focus:outline-none"
-                title="选择思考强度"
+            <button
+              type="button"
+              disabled={streamingChat || !historyReady}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleCreateSession();
+              }}
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50/60 hover:text-blue-700 disabled:opacity-45"
+              title="开启全新对话会话（独立上下文、节省 Token）"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新会话</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAiMenuOpen((cur) => (cur === 'more' ? 'none' : 'more'));
+              }}
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition ${
+                aiMenuOpen === 'more'
+                  ? 'border-blue-400 bg-blue-50 text-blue-700'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+              }`}
+              title="更多选项（原文追溯、AI 笔记权限、清理会话）"
+            >
+              <MoreHorizontal className="h-3.5 w-3.5" />
+            </button>
+
+            {/* Popover A: Session List Manager */}
+            {aiMenuOpen === 'sessions' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-2 right-2 top-full z-40 mt-1 rounded-2xl border border-slate-200 bg-white p-2 shadow-xl"
               >
-                {REASONING_EFFORT_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+                <div className="mb-1.5 flex items-center justify-between px-1.5">
+                  <span className="text-[11px] font-semibold text-slate-600">
+                    本篇对话会话（{sessions.length}）
+                  </span>
+                  <button
+                    type="button"
+                    disabled={streamingChat || !historyReady}
+                    onClick={handleCreateSession}
+                    className="inline-flex items-center gap-0.5 rounded-lg bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>新建</span>
+                  </button>
+                </div>
+
+                {streamingChat && (
+                  <div className="mb-1.5 rounded-lg bg-amber-50 px-2 py-1 text-[10px] text-amber-800">
+                    正在生成回答，停止后可切换或删除会话
+                  </div>
+                )}
+
+                <div className="max-h-64 space-y-1 overflow-y-auto thin-scroll">
+                  {[...sessions]
+                    .sort((a, b) => b.updatedAt - a.updatedAt)
+                    .map((sess) => {
+                      const isCurrent = sess.id === activeSession?.id;
+                      const isRenaming = renamingSessionId === sess.id;
+                      const hasDeepRead = sess.messages.some((m) => m.deepRead);
+                      const turnCount = Math.ceil(sess.messages.length / 2);
+
+                      return (
+                        <div
+                          key={sess.id}
+                          className={`group flex items-center gap-1.5 rounded-xl border px-2 py-1.5 transition ${
+                            isCurrent
+                              ? 'border-blue-200 bg-blue-50/70'
+                              : 'border-transparent hover:border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {isRenaming ? (
+                            <form
+                              className="flex flex-1 min-w-0 items-center gap-1"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleCommitRenameSession(sess.id);
+                              }}
+                            >
+                              <input
+                                autoFocus
+                                value={renameSessionDraft}
+                                onChange={(e) => setRenameSessionDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setRenamingSessionId(null);
+                                }}
+                                maxLength={32}
+                                className="flex-1 min-w-0 rounded-lg border border-blue-300 bg-white px-2 py-0.5 text-[11px] text-slate-800 focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="rounded-md bg-blue-600 p-1 text-white hover:bg-blue-700"
+                                title="保存名称"
+                              >
+                                <Check className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenamingSessionId(null)}
+                                className="rounded-md p-1 text-slate-400 hover:bg-slate-200"
+                                title="取消"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={streamingChat}
+                                onClick={() => handleSelectSession(sess.id)}
+                                className="flex flex-1 min-w-0 flex-col text-left disabled:opacity-60"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`truncate text-xs ${
+                                      isCurrent
+                                        ? 'font-semibold text-blue-800'
+                                        : 'font-medium text-slate-700'
+                                    }`}
+                                  >
+                                    {sess.title}
+                                  </span>
+                                  {hasDeepRead && (
+                                    <span className="shrink-0 rounded bg-violet-100 px-1 py-0.2 text-[9px] font-medium text-violet-700">
+                                      精读
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
+                                  <span>{turnCount > 0 ? `${turnCount} 轮对话` : '空对话'}</span>
+                                  <span>·</span>
+                                  <span>{formatSessionTime(sess.updatedAt)}</span>
+                                </div>
+                              </button>
+
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={streamingChat}
+                                  onClick={() => {
+                                    setRenamingSessionId(sess.id);
+                                    setRenameSessionDraft(sess.title);
+                                  }}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-30"
+                                  title="重命名会话"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={streamingChat}
+                                  onClick={() => handleDeleteSession(sess.id)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-rose-100 hover:text-rose-600 disabled:opacity-30"
+                                  title={sessions.length > 1 ? '删除会话' : '清空会话'}
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            {/* Popover B: Low-frequency AI Preferences & Session Actions */}
+            {aiMenuOpen === 'more' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-2 top-full z-40 mt-1 w-60 rounded-2xl border border-slate-200 bg-white p-2 shadow-xl space-y-1.5 text-xs"
+              >
+                <label className="flex items-start justify-between gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50 cursor-pointer">
+                  <div>
+                    <div className="font-medium text-amber-800">原文追溯</div>
+                    <div className="text-[10px] text-slate-400">
+                      附带原文出处卡片与定位按钮
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={sourceTraceEnabled}
+                    onChange={(e) => setSourceTraceEnabled(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-amber-600"
+                  />
+                </label>
+
+                <label className="flex items-start justify-between gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50 cursor-pointer">
+                  <div>
+                    <div className="font-medium text-violet-800">可写 AI 笔记</div>
+                    <div className="text-[10px] text-slate-400">
+                      仅允许写入 AI 自建笔记，不改用户笔记
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={allowAiNotes}
+                    onChange={(e) => setAllowAiNotes(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-violet-600"
+                  />
+                </label>
+
+                <div className="border-t border-slate-100 pt-1 space-y-0.5">
+                  <button
+                    type="button"
+                    disabled={messages.length === 0 || streamingChat}
+                    onClick={handleClearCurrentSession}
+                    className="flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left text-slate-600 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>清空当前会话消息</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiMenuOpen('none');
+                      onOpenSettings('ai');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left text-blue-600 hover:bg-blue-50"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    <span>管理 AI 供应商与模型</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Compact AI Controls Row 2: Context, Source Trace, AI Notes, Clear */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/40 px-3 py-1.5 text-[11px] text-slate-600">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button disabled={streamingChat || !historyReady} onClick={()=>void handleSendChat(DEEP_READ,'full')}
-                className="rounded-lg bg-blue-600 px-2.5 py-1.5 font-medium text-white disabled:opacity-50">精读本文</button>
-              <button disabled={streamingChat} onClick={onRequestAiCapture}
-                className="rounded-lg border border-violet-200 bg-violet-50 px-2 py-1.5 font-medium text-violet-700">框选问 AI</button>
-              <label
-                className="flex items-center gap-1 cursor-pointer"
-                title="开启后 AI 会在结论中标注页码与原文定位词，点击即可跳转并高亮原文"
+          {/* Row 2: High-frequency Actions + Compact Model & Thinking Capsule */}
+          <div className="relative flex items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/40 px-2.5 py-1.5 text-[11px]">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={streamingChat || !historyReady}
+                onClick={() => void handleSendChat(DEEP_READ, 'full')}
+                className="rounded-lg bg-blue-600 px-2.5 py-1 font-medium text-white hover:bg-blue-700 disabled:opacity-50"
               >
-                <input
-                  type="checkbox"
-                  checked={sourceTraceEnabled}
-                  onChange={(e) => setSourceTraceEnabled(e.target.checked)}
-                  className="rounded border-slate-300 text-amber-600"
-                />
-                <span className="text-amber-700 font-medium">原文追溯</span>
-              </label>
-              <label
-                className="flex items-center gap-1 cursor-pointer"
-                title="允许 AI 按指令写入 AI 自建笔记（严格隔离，绝不修改用户笔记）"
+                精读本文
+              </button>
+              <button
+                type="button"
+                disabled={streamingChat}
+                onClick={onRequestAiCapture}
+                className="rounded-lg border border-violet-200 bg-violet-50 px-2 py-1 font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-50"
               >
-                <input
-                  type="checkbox"
-                  checked={allowAiNotes}
-                  onChange={(e) => setAllowAiNotes(e.target.checked)}
-                  className="rounded border-slate-300 text-violet-600"
-                />
-                <span className="text-violet-700 font-medium">可写AI笔记</span>
-              </label>
-            </div>
-            <div className="flex items-center gap-2">
-              {messages.length > 0 && !streamingChat && (
-                <button
-                  onClick={() => {
-                    setMessages([]);
-                    void saveChatHistory(historyKey, []);
-                  }}
-                  className="text-slate-400 hover:text-rose-600"
-                  title="清空对话"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              )}
-              <button onClick={() => onOpenSettings('ai')} className="text-blue-600 hover:underline">
-                管理模型
+                框选问 AI
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAiMenuOpen((cur) => (cur === 'model' ? 'none' : 'model'));
+              }}
+              className={`flex min-w-0 max-w-[52%] items-center gap-1 rounded-lg border px-2 py-1 transition ${
+                aiMenuOpen === 'model'
+                  ? 'border-blue-400 bg-blue-50 text-blue-800'
+                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+              }`}
+              title={`切换模型或思考强度（当前：${selectedModel || '未配置'}）`}
+            >
+              {reasoningEffort !== 'off' && (
+                <Brain className="h-3 w-3 shrink-0 text-violet-600" />
+              )}
+              <span className="truncate font-medium">
+                {selectedModel || '未配置模型'}
+              </span>
+              {reasoningEffort !== 'off' && (
+                <span className="shrink-0 rounded bg-violet-100 px-1 text-[9px] font-semibold text-violet-700">
+                  {reasoningEffort === 'low' ? '低' : reasoningEffort === 'medium' ? '中' : '高'}
+                </span>
+              )}
+              <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+            </button>
+
+            {/* Popover C: Model & Reasoning Picker */}
+            {aiMenuOpen === 'model' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-2 top-full z-40 mt-1 w-72 max-w-[calc(100%-1rem)] rounded-2xl border border-slate-200 bg-white p-3 shadow-xl space-y-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-600">对话模型</label>
+                  <select
+                    value={
+                      selectedProviderId && selectedModel
+                        ? `${selectedProviderId}::${selectedModel}`
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (!e.target.value) return;
+                      const [pid, ...rest] = e.target.value.split('::');
+                      setSelectedProviderId(pid);
+                      setSelectedModel(rest.join('::'));
+                    }}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                  >
+                    {settings.ai.providers.every((p) => p.models.length === 0) ? (
+                      <option value="">未配置 AI 模型（请点下方管理模型）</option>
+                    ) : (
+                      settings.ai.providers.map((p) =>
+                        p.models.length > 0 ? (
+                          <optgroup key={p.id} label={p.name}>
+                            {p.models.map((m) => (
+                              <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                                {m} ({p.name})
+                              </option>
+                            ))}
+                          </optgroup>
+                        ) : null,
+                      )
+                    )}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                    <Brain className="h-3.5 w-3.5 text-violet-600" />
+                    <span>思考强度</span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1">
+                    {REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setReasoningEffort(opt.id)}
+                        className={`rounded-lg py-1 text-[11px] font-medium transition ${
+                          reasoningEffort === opt.id
+                            ? 'bg-violet-600 text-white shadow-sm'
+                            : 'text-slate-600 hover:bg-white'
+                        }`}
+                        title={opt.desc}
+                      >
+                        {opt.id === 'off' ? '关闭' : opt.label.replace('强度', '')}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between border-t border-slate-100 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiMenuOpen('none');
+                      onOpenSettings('ai');
+                    }}
+                    className="text-[11px] font-medium text-blue-600 hover:underline"
+                  >
+                    管理供应商与模型 →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiMenuOpen('none')}
+                    className="rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-200"
+                  >
+                    完成
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Message List */}
@@ -1303,12 +1834,14 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                         setScope('auto');
                       }}>换范围重问</button>}
                       <button
+                        type="button"
                         onClick={async () => {
+                          const cleanedAnswer = cleanAiContentForNote(msg.content);
                           const qaBlock = prevUserMsg
                             ? `\n### AI 问答：${prevUserMsg.content.slice(0, 48)}\n${
                                 prevUserMsg.quote ? `> ${prevUserMsg.quote}\n\n` : ''
-                              }${msg.content}\n`
-                            : `\n### AI 解答摘录\n${msg.content}\n`;
+                              }${cleanedAnswer}\n`
+                            : `\n### AI 解答摘录\n${cleanedAnswer}\n`;
                           const targetTitle = await onAppendToActiveNote(qaBlock);
                           setChatToast(`已导入至活跃笔记《${targetTitle}》`);
                           window.setTimeout(() => setChatToast(null), 2600);
@@ -1427,6 +1960,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
             )}
             <div className="flex items-end gap-2">
               <textarea
+                ref={chatInputRef}
                 disabled={streamingChat}
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
@@ -1446,18 +1980,22 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
               />
               {streamingChat ? (
                 <button
-                  onClick={() => chatAbortRef.current?.abort()}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-700"
+                  type="button"
+                  onClick={handleStopChat}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-700 active:scale-95 transition"
                   title="停止生成"
+                  aria-label="停止生成"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                 </button>
               ) : (
                 <button
+                  type="button"
                   onClick={() => void handleSendChat()}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white hover:bg-blue-700"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white hover:bg-blue-700 active:scale-95 transition"
                   disabled={!historyReady}
                   title="发送"
+                  aria-label="发送"
                 >
                   <Send className="h-4 w-4" />
                 </button>

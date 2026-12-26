@@ -77,8 +77,26 @@
   background: rgba(59, 130, 246, 0.28);
 }
 
+.zotink-text-layer.has-live-sel ::selection {
+  background: transparent;
+}
+
+.zotink-text-layer.has-live-sel ::-moz-selection {
+  background: transparent;
+}
+
 .zotink-text-layer br::selection {
   background: transparent;
+}
+
+/* PDF.js internal text-measurement canvas must stay hidden */
+.hiddenCanvasElement {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  display: none;
 }
 
 /* Dynamic anti-jump sentinel (repositioned next to active span during drag selection) */

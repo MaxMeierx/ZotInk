@@ -87,6 +87,7 @@ interface PdfPageCanvasProps {
   onTextSelected: (payload: SelectionPayload | null) => void;
   onSelectionContextChange?: (ctx: { text: string; pageIndex: number } | null) => void;
   onPenDrawingChange?: (drawing: boolean) => void;
+  selectionTranslateDelayMs?: number;
 }
 
 function pointToSegmentDist(
@@ -159,6 +160,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   onTextSelected,
   onSelectionContextChange,
   onPenDrawingChange,
+  selectionTranslateDelayMs = 1000,
 }) => {
   const pageIndex = pageNumber - 1;
   const containerRef = useRef<HTMLDivElement>(null);
@@ -209,10 +211,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   onSelectionContextChangeRef.current = onSelectionContextChange;
   const isPointerSelectingTextRef = useRef(false);
   const endOfContentRef = useRef<HTMLDivElement | null>(null);
+  const liveSelSvgRef = useRef<SVGSVGElement | null>(null);
+  const prevRangeRef = useRef<Range | null>(null);
   const textSelectStartRef = useRef<{ x: number; y: number; pointerType: string } | null>(null);
   const lastSelectPointerTypeRef = useRef<string>('mouse');
   const selectionIdleTimerRef = useRef<number | null>(null);
   const contextEmitTimerRef = useRef<number | null>(null);
+  const viewportRef = useRef<PageViewport | null>(null);
+  viewportRef.current = viewport;
+  const highlightColorRef = useRef(highlightColor);
+  highlightColorRef.current = highlightColor;
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
 
   const isCanvasActive = CANVAS_TOOLS.has(toolMode);
   const isStylusPreferred = STYLUS_ONLY_TOOLS.has(toolMode);
@@ -283,8 +293,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
   }, [pdfDoc, pageNumber]);
 
-  // Keep viewport object synchronized when scale changes
+  // Keep viewport object & TextLayer CSS scale variables synchronized immediately when scale changes
   useEffect(() => {
+    const textDiv = textLayerRef.current;
+    if (textDiv) {
+      textDiv.style.setProperty('--scale-factor', String(scale));
+      textDiv.style.setProperty('--user-unit', '1');
+      textDiv.style.setProperty('--total-scale-factor', String(scale));
+      textDiv.classList.remove('has-live-sel');
+    }
+    if (liveSelSvgRef.current) {
+      liveSelSvgRef.current.replaceChildren();
+    }
     let cancelled = false;
     pdfDoc.getPage(pageNumber).then((page) => {
       if (cancelled) return;
@@ -1035,11 +1055,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const repositionEndOfContent = (
     layer: HTMLElement,
     targetSpan: HTMLElement | null,
-    backward: boolean,
+    modifyStart: boolean,
   ) => {
     const endDiv = endOfContentRef.current;
     if (!endDiv || !targetSpan || targetSpan === endDiv || targetSpan.parentNode !== layer) return;
-    if (backward) {
+    if (layer.style.width) endDiv.style.width = layer.style.width;
+    if (layer.style.height) endDiv.style.height = layer.style.height;
+    if (modifyStart) {
       if (targetSpan.previousSibling !== endDiv) {
         layer.insertBefore(endDiv, targetSpan);
       }
@@ -1051,10 +1073,130 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const resetEndOfContent = () => {
     const layer = textLayerRef.current;
     const endDiv = endOfContentRef.current;
+    prevRangeRef.current = null;
     layer?.classList.remove('selecting');
+    if (endDiv) {
+      endDiv.style.width = '';
+      endDiv.style.height = '';
+    }
     if (layer && endDiv && endDiv.parentNode === layer && layer.lastChild !== endDiv) {
       layer.appendChild(endDiv);
     }
+  };
+
+  const clearLiveSelectionOverlay = () => {
+    const svg = liveSelSvgRef.current;
+    if (svg && svg.childNodes.length > 0) {
+      svg.replaceChildren();
+    }
+    textLayerRef.current?.classList.remove('has-live-sel');
+  };
+
+  const paintLiveSelectionOverlay = (range: Range, activeTool: ToolMode) => {
+    const svg = liveSelSvgRef.current;
+    const container = containerRef.current;
+    const layer = textLayerRef.current;
+    const vp = viewportRef.current;
+    if (!svg || !container || !layer || !vp) return;
+
+    const pageRect = container.getBoundingClientRect();
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) =>
+        r.width > 1.5 &&
+        r.height > 1.5 &&
+        r.right >= pageRect.left - 2 &&
+        r.left <= pageRect.right + 2 &&
+        r.bottom >= pageRect.top - 2 &&
+        r.top <= pageRect.bottom + 2,
+    );
+    if (clientRects.length === 0) {
+      clearLiveSelectionOverlay();
+      return;
+    }
+
+    const rawPdfRects: number[][] = [];
+    for (const cr of clientRects) {
+      const vx1 = cr.left - pageRect.left;
+      const vy1 = cr.top - pageRect.top;
+      const vx2 = cr.right - pageRect.left;
+      const vy2 = cr.bottom - pageRect.top;
+      const [px1, py1] = vp.convertToPdfPoint(vx1, vy2);
+      const [px2, py2] = vp.convertToPdfPoint(vx2, vy1);
+      rawPdfRects.push([
+        Math.min(px1, px2),
+        Math.min(py1, py2),
+        Math.max(px1, px2),
+        Math.max(py1, py2),
+      ]);
+    }
+
+    const merged = mergeLineRects(rawPdfRects);
+    if (merged.length === 0) {
+      clearLiveSelectionOverlay();
+      return;
+    }
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const g = document.createElementNS(SVG_NS, 'g');
+    const color =
+      activeTool === 'select'
+        ? '#3b82f6'
+        : highlightColorRef.current || (activeTool === 'underline' ? '#2ea8e5' : '#ffd400');
+
+    if (activeTool === 'underline') {
+      const strokeW = Math.max(1.8, 2.0 * scaleRef.current);
+      for (const r of merged) {
+        const [vx1, vy1] = vp.convertToViewportPoint(r[0], r[1]);
+        const [vx2, vy2] = vp.convertToViewportPoint(r[2], r[3]);
+        const x = Math.min(vx1, vx2);
+        const y = Math.min(vy1, vy2);
+        const w = Math.abs(vx2 - vx1);
+        const h = Math.abs(vy2 - vy1);
+
+        const tint = document.createElementNS(SVG_NS, 'rect');
+        tint.setAttribute('x', x.toFixed(1));
+        tint.setAttribute('y', y.toFixed(1));
+        tint.setAttribute('width', w.toFixed(1));
+        tint.setAttribute('height', h.toFixed(1));
+        tint.setAttribute('rx', '1.5');
+        tint.setAttribute('fill', color);
+        tint.setAttribute('fill-opacity', '0.12');
+        g.appendChild(tint);
+
+        const line = document.createElementNS(SVG_NS, 'line');
+        line.setAttribute('x1', x.toFixed(1));
+        line.setAttribute('y1', (y + h).toFixed(1));
+        line.setAttribute('x2', (x + w).toFixed(1));
+        line.setAttribute('y2', (y + h).toFixed(1));
+        line.setAttribute('stroke', color);
+        line.setAttribute('stroke-width', strokeW.toFixed(2));
+        line.setAttribute('stroke-linecap', 'round');
+        g.appendChild(line);
+      }
+    } else {
+      g.setAttribute('opacity', activeTool === 'highlight' ? '0.34' : '0.26');
+      g.style.mixBlendMode = 'multiply';
+      for (const r of merged) {
+        const [vx1, vy1] = vp.convertToViewportPoint(r[0], r[1]);
+        const [vx2, vy2] = vp.convertToViewportPoint(r[2], r[3]);
+        const x = Math.min(vx1, vx2);
+        const y = Math.min(vy1, vy2);
+        const w = Math.abs(vx2 - vx1);
+        const h = Math.abs(vy2 - vy1);
+
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        rect.setAttribute('x', x.toFixed(1));
+        rect.setAttribute('y', y.toFixed(1));
+        rect.setAttribute('width', w.toFixed(1));
+        rect.setAttribute('height', h.toFixed(1));
+        rect.setAttribute('rx', '1.5');
+        rect.setAttribute('fill', color);
+        g.appendChild(rect);
+      }
+    }
+
+    svg.replaceChildren(g);
+    layer.classList.add('has-live-sel');
   };
 
   const extractCurrentSelection = (): SelectionPayload | null => {
@@ -1160,11 +1302,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       if (toolMode === 'highlight' || toolMode === 'underline') {
         onCreateTextMark(toolMode, pageIndex, payload.text, payload.rects, highlightColor);
         window.getSelection()?.removeAllRanges();
+        clearLiveSelectionOverlay();
         resetEndOfContent();
         onTextSelected(null);
         return;
       }
 
+      resetEndOfContent();
       onSelectionContextChangeRef.current?.({
         text: payload.text,
         pageIndex: payload.pageIndex,
@@ -1175,20 +1319,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   const scheduleSelectionCommitRef = useRef(scheduleSelectionCommit);
   scheduleSelectionCommitRef.current = scheduleSelectionCommit;
+  const selectionTranslateDelayRef = useRef(selectionTranslateDelayMs);
+  selectionTranslateDelayRef.current = Math.max(150, Math.min(5000, selectionTranslateDelayMs || 1000));
 
   // Unified text-selection lifecycle across select / highlight / underline modes:
-  // 1. Dynamically repositions .endOfContent next to the active span during drag so Chromium
-  //    never jumps to selecting the entire paragraph/page across whitespace gaps.
-  // 2. Listens on window pointerup/pointercancel so releasing outside the page boundary still commits.
-  // 3. Uses fast commit for mouse/stylus drags and 850ms handle-adjustment debounce for touch handles.
+  // 1. Adopts official PDF.js TextLayerBuilder prevRange + endOfContent repositioning for ALL
+  //    input types (mouse, stylus, AND Android touch teardrop handles) so dragging across
+  //    whitespace gaps never jumps to selecting the entire paragraph/page.
+  // 2. Paints a smooth per-line merged live SVG selection overlay (zero React re-renders)
+  //    so even LaTeX/academic PDFs highlight continuously across sentences instead of word-by-word.
+  // 3. Listens on window pointerup/pointercancel/blur so releasing outside the page still commits.
   useEffect(() => {
     const isTextTool =
       toolMode === 'select' || toolMode === 'highlight' || toolMode === 'underline';
-    if (!isVisible || !isTextTool) return;
+    if (!isVisible || !isTextTool) {
+      clearLiveSelectionOverlay();
+      return;
+    }
 
     const onSelectionChange = () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        clearLiveSelectionOverlay();
         if (selectionIdleTimerRef.current !== null) {
           window.clearTimeout(selectionIdleTimerRef.current);
           selectionIdleTimerRef.current = null;
@@ -1207,27 +1359,48 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       if (!layer) return;
       try {
         const range = sel.getRangeAt(0);
-        if (!layer.contains(range.commonAncestorContainer)) return;
-
-        // Keep endOfContent anchored immediately adjacent to the active focus span while dragging
-        if (isPointerSelectingTextRef.current && lastSelectPointerTypeRef.current !== 'touch') {
-          const backward = isSelectionBackward(sel);
-          const focusNode =
-            sel.focusNode && layer.contains(sel.focusNode)
-              ? sel.focusNode
-              : backward
-                ? range.startContainer
-                : range.endContainer;
-          const focusSpan = getDirectTextChild(layer, focusNode);
-          if (focusSpan) {
-            repositionEndOfContent(layer, focusSpan, backward);
+        if (!layer.contains(range.commonAncestorContainer)) {
+          clearLiveSelectionOverlay();
+          if (!isPointerSelectingTextRef.current) {
+            resetEndOfContent();
           }
           return;
         }
 
-        // Not actively dragging -> likely Android teardrop selection handles adjusting
+        // Paint smooth merged per-line live selection preview (hides choppy word-by-word ::selection)
+        paintLiveSelectionOverlay(range, toolMode);
+
+        // Official PDF.js Chromium anti-jump logic using prevRange boundary comparison
+        // (works for mouse drag, stylus drag, AND Android dual teardrop selection handles!)
+        layer.classList.add('selecting');
+        const prev = prevRangeRef.current;
+        let modifyStart = false;
+        if (prev) {
+          try {
+            modifyStart =
+              range.compareBoundaryPoints(Range.END_TO_END, prev) === 0 ||
+              range.compareBoundaryPoints(Range.START_TO_END, prev) === 0;
+          } catch {
+            modifyStart = isSelectionBackward(sel);
+          }
+        } else {
+          modifyStart = isSelectionBackward(sel);
+        }
+
+        const boundaryNode = modifyStart ? range.startContainer : range.endContainer;
+        const anchorSpan = getDirectTextChild(layer, boundaryNode);
+        if (anchorSpan) {
+          repositionEndOfContent(layer, anchorSpan, modifyStart);
+        }
+        prevRangeRef.current = range.cloneRange();
+
+        if (isPointerSelectingTextRef.current && lastSelectPointerTypeRef.current !== 'touch') {
+          return;
+        }
+
+        // Not actively mouse/stylus dragging -> Android teardrop selection handles adjusting
         if (toolMode === 'select') {
-          scheduleSelectionCommitRef.current(1000);
+          scheduleSelectionCommitRef.current(selectionTranslateDelayRef.current);
         } else {
           scheduleSelectionCommitRef.current(850);
         }
@@ -1252,8 +1425,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const layer = textLayerRef.current;
         if (sel && !sel.isCollapsed && sel.rangeCount > 0 && layer) {
           try {
-            if (layer.contains(sel.getRangeAt(0).commonAncestorContainer)) {
-              scheduleSelectionCommitRef.current(toolMode === 'select' ? 1000 : 850);
+            const range = sel.getRangeAt(0);
+            if (layer.contains(range.commonAncestorContainer)) {
+              paintLiveSelectionOverlay(range, toolMode);
+              scheduleSelectionCommitRef.current(
+                toolMode === 'select' ? selectionTranslateDelayRef.current : 850,
+              );
             }
           } catch {
             // ignore
@@ -1263,7 +1440,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       }
 
       if (toolMode === 'select') {
-        scheduleSelectionCommitRef.current(1000);
+        scheduleSelectionCommitRef.current(selectionTranslateDelayRef.current);
         return;
       }
 
@@ -1276,17 +1453,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
     const onWindowPointerUp = (ev: PointerEvent) => finishTextPointer(ev, false);
     const onWindowPointerCancel = (ev: PointerEvent) => finishTextPointer(ev, true);
+    const onWindowBlur = () => {
+      isPointerSelectingTextRef.current = false;
+      textSelectStartRef.current = null;
+      resetEndOfContent();
+    };
 
     document.addEventListener('selectionchange', onSelectionChange);
     window.addEventListener('pointerup', onWindowPointerUp);
     window.addEventListener('pointercancel', onWindowPointerCancel);
+    window.addEventListener('blur', onWindowBlur);
 
     return () => {
       document.removeEventListener('selectionchange', onSelectionChange);
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
       isPointerSelectingTextRef.current = false;
       textSelectStartRef.current = null;
+      clearLiveSelectionOverlay();
       resetEndOfContent();
       if (selectionIdleTimerRef.current !== null) {
         window.clearTimeout(selectionIdleTimerRef.current);
@@ -1313,7 +1498,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     for (const ann of activeAnnotations) {
       if (ann.type !== 'highlight' && ann.type !== 'underline') continue;
       if (!ann.position.rects) continue;
-      for (const r of ann.position.rects) {
+      for (const r of mergeLineRects(ann.position.rects)) {
         const [vx1, vy1] = viewport.convertToViewportPoint(r[0], r[1]);
         const [vx2, vy2] = viewport.convertToViewportPoint(r[2], r[3]);
         const minX = Math.min(vx1, vx2) - 4;
@@ -1595,6 +1780,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           })}
         </svg>
       )}
+
+      {/* 2.5 Live Merged Text-Selection Preview Overlay (zero React re-renders, eliminates word-by-word gaps!) */}
+      <svg
+        ref={liveSelSvgRef}
+        className="absolute inset-0 z-[1] w-full h-full pointer-events-none select-none"
+        width={dimensions.width}
+        height={dimensions.height}
+        viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+      />
 
       {/* 3. PDF.js Selectable TextLayer (z-index: 2, with dynamic .endOfContent anti-jump sentinel) */}
       <div

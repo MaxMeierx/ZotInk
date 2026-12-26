@@ -9,6 +9,11 @@
     "preview": "vite preview --host",
     "cap:sync": "npm run build && npx cap sync android",
     "apk:build": "node scripts/build-android-apk.mjs",
+    "hap:web": "tsc --noEmit && vite build --mode harmony --outDir harmony/entry/src/main/resources/rawfile/www --emptyOutDir",
+    "hap:build": "npm run hap:web && node scripts/build-harmony-hap.mjs",
+    "hap:open": "npm run hap:web && node scripts/build-harmony-hap.mjs --openharmony",
+    "hap:project": "npm run hap:web && node scripts/build-harmony-hap.mjs --project",
+    "test:harmony": "node scripts/test-harmony.mjs",
     "test:sync": "node scripts/test-sync-safety.mjs"
   },
   "dependencies": {

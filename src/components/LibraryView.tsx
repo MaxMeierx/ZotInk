@@ -50,6 +50,7 @@ import {
 } from '../services/zotero';
 import { EASYSCHOLAR_FIELD_LABELS, normalizePublicationName } from '../services/easyscholar';
 import { APP_VERSION_NAME } from '../version';
+import { isHarmonyApp } from '../services/http';
 import type { SettingsTab } from './SettingsModal';
 
 interface LibraryViewProps {
@@ -658,10 +659,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               >
                 {APP_VERSION_NAME}
               </button>
-              <span className="text-xs font-normal text-slate-500 hidden sm:inline">文献手写与 AI 阅读器</span>
+              <span className="text-xs font-normal text-slate-500 hidden sm:inline">
+                {isHarmonyApp() ? '鸿蒙测试版' : '文献手写与 AI 阅读器'}
+              </span>
             </h1>
             <p className="text-[11px] text-slate-500">
-              {settings.zotero.username
+              {isHarmonyApp() ? '建议先导入本地 PDF 测试手写，联网功能受跨域限制' : settings.zotero.username
                 ? `Zotero：${settings.zotero.username}${settings.webdav.enabled ? ' · WebDAV' : ''}`
                 : '支持 Zotero 同步 · WebDAV · 影响因子分区 · 压感手写与双屏阅读'}
             </p>
@@ -909,7 +912,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <Sparkles className="mx-auto h-10 w-10 text-blue-500" />
                 <h2 className="mt-3 text-base font-bold text-slate-900">暂无匹配文献</h2>
                 <p className="mt-2 text-xs leading-relaxed text-slate-500">
-                  点击上方<strong>“同步”</strong>拉取你的 Zotero 文献库，或先<strong>“导入 PDF”</strong>体验手写与 AI 阅读。
+                  {isHarmonyApp() ? '选择设备中的 PDF，试试翻页、缩放和手写批注。' :
+                    <>点击上方<strong>“同步”</strong>拉取你的 Zotero 文献库，或先<strong>“导入 PDF”</strong>体验手写与 AI 阅读。</>}
                 </p>
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                   <button

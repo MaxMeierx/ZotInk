@@ -2,6 +2,10 @@
 
 专为安卓平板与触控笔打造的个人文献阅读 App，基于 **React + TypeScript + PDF.js + Capacitor** 构建，支持电脑浏览器调试、局域网平板直连体验，以及一键打包为离线安卓 APK。
 
+## 鸿蒙 6.0 测试版
+
+独立的 `harmony/` 工程通过 ArkWeb 运行本地阅读器，优先测试 PDF 导入、阅读和手写。运行 `npm run hap:project` 可生成包含网页资源的 DevEco Studio 工程。构建 HAP、真机签名和功能限制见[鸿蒙测试指南](docs/harmony.md)。安卓仍使用 `npm run apk:build`。
+
 ## 核心功能
 
 1. **Zotero 同步 + 自定义 WebDAV**

@@ -11,3 +11,19 @@ android/
 *.jks
 .signing/
 .DS_Store
+
+# Local HarmonyOS builds, SDK paths and signing material
+*.hap
+ZotInk-DevEco.zip
+*.csr
+*.p7b
+*.p12
+*.cer
+harmony/.idea/
+harmony/**/.hvigor/
+harmony/**/.preview/
+harmony/**/.cxx/
+harmony/**/build/
+harmony/**/oh_modules/
+harmony/local.properties
+harmony/entry/src/main/resources/rawfile/www/

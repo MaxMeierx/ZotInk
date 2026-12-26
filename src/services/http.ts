@@ -11,6 +11,11 @@ export interface ProxyFetchOptions {
 
 const STANDARD_BROWSER_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
+// The packaged ArkWeb page runs without Vite's development proxy.
+export function isHarmonyApp(): boolean {
+  return typeof window !== 'undefined' && window.location.origin === 'https://zotink.invalid';
+}
+
 export function isNativeApp(): boolean {
   try {
     return Capacitor.isNativePlatform();
@@ -68,7 +73,7 @@ export async function smartFetch(url: string, options: ProxyFetchOptions = {}): 
   const method = (options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = { ...(options.headers || {}) };
 
-  const shouldProxy = Boolean(options.useProxy) && !isNativeApp();
+  const shouldProxy = Boolean(options.useProxy) && !isNativeApp() && !isHarmonyApp();
 
   if (!shouldProxy) {
     return raceWithAbort(

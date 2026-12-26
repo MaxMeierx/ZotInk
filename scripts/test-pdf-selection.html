@@ -1,0 +1,123 @@
+<!doctype html>
+<!-- Run npm run dev and open /scripts/test-pdf-selection.html in Chromium. -->
+<meta charset="utf-8">
+<title>PDF 选区回归测试</title>
+<link rel="stylesheet" href="/src/index.css">
+<div class="zotink-text-layer" style="width: 480px; height: 240px; font: 14px/1 monospace"></div>
+<output style="position: absolute; top: 250px">Running…</output>
+<script type="module">
+  import { constrainColumnSelection, prepareTextSelection, selectedTextRects } from '/src/utils/pdfTextSelection.ts';
+
+  const layer = document.querySelector('.zotink-text-layer');
+  const result = document.querySelector('output');
+  function check(condition, message) {
+    if (!condition) {
+      result.textContent = 'FAIL ' + message;
+      throw new Error(message);
+    }
+  }
+  function run(column, row) {
+    const span = document.createElement('span');
+    span.dir = 'ltr';
+    span.textContent = column + row + ' example sentence';
+    span.style.cssText = `left:${column === 'L' ? 24 : 264}px; top:${20 + row * 22}px; transform:scaleX(.92)`;
+    layer.append(span);
+    return span.firstChild;
+  }
+  function glyphs(node) {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    return range.getBoundingClientRect();
+  }
+
+  const left = [];
+  for (let i = 0; i < 8; i++) {
+    left.push(run('L', i));
+    run('R', i);
+  }
+  const original = glyphs(left[3]);
+  prepareTextSelection(layer);
+  const after = glyphs(left[3]);
+  check(Math.abs(original.left - after.left) < 0.1, 'scaled text shifted horizontally');
+  check(Math.abs(original.top - after.top) <= 1, 'text shifted vertically');
+
+  // Probe the same x across an entire line gap. A container or a line boundary
+  // instead of the adjacent character can send a native handle to a page edge.
+  for (let y = 71; y <= 93; y++) {
+    const caret = document.caretPositionFromPoint(96, y);
+    check([left[2], left[3]].includes(caret?.offsetNode), 'lost line at y=' + y);
+    check(caret.offset >= 8 && caret.offset <= 10, 'lost character at y=' + y);
+  }
+  const sentinel = document.createElement('div');
+  sentinel.className = 'endOfContent';
+  layer.classList.add('selecting');
+  left[3].parentNode.after(sentinel);
+  for (const [start, end] of [[2, 5], [5, 2]]) {
+    const sel = getSelection();
+    sel.setBaseAndExtent(left[start], 1, left[end], 12);
+    check(!sel.toString().includes('R') && sel.toString().includes('L4'), 'crossed gutter');
+    const rects = selectedTextRects(sel.getRangeAt(0), layer);
+    check(rects.length === 4, 'selected an extra box');
+    check(rects.every(r => r.left >= after.left - 0.1 && r.right <= after.right + 0.1),
+      'highlight includes padding or sentinel');
+    sel.removeAllRanges();
+  }
+
+  layer.replaceChildren();
+  for (const i of [0, 1, 3, 4, 5, 6, 7, 2]) run('L', i);
+  prepareTextSelection(layer);
+  check([...layer.querySelectorAll('span')].every((s, i) => s.textContent.startsWith('L' + i)),
+    'out-of-order line left at end of page');
+  // An offset gutter, PDF.js space runs and a rotated label previously
+  // caused both columns on each line to be treated as one long sentence.
+  layer.replaceChildren();
+  const label = run('Fig', 0).parentNode;
+  label.style.transform = 'rotate(90deg)';
+  const cols = [[], []];
+  for (let i = 1; i < 8; i++) {
+    const l = run('L', i);
+    l.parentNode.style.left = '96px';
+    cols[0].push(l);
+    const space = run(' ', i);
+    space.data = ' ';
+    space.parentNode.style.left = '243px';
+    const r = run('R', i);
+    r.parentNode.style.left = '260px';
+    cols[1].push(r);
+  }
+  prepareTextSelection(layer);
+  for (const [column, nodes] of cols.entries()) {
+    for (const [start, end] of [[1, 4], [4, 1]]) {
+      const sel = getSelection();
+      sel.setBaseAndExtent(nodes[start], 1, nodes[end], 9);
+      check(!sel.toString().includes(column ? 'L' : 'R'), 'offset gutter crossed');
+      sel.removeAllRanges();
+    }
+  }
+  for (const side of [0, 1]) {
+    const sel = getSelection();
+    const anchor = cols[side][3];
+    const other = cols[1 - side][3];
+    sel.setBaseAndExtent(anchor, 8, anchor, 12);
+    const previous = sel.getRangeAt(0).cloneRange();
+    sel.setBaseAndExtent(anchor, 8, other, 5);
+    const range = constrainColumnSelection(sel, previous);
+    check(sel.toString().trim() === (side ? anchor.data.slice(0, 8) : anchor.data.slice(8)),
+      'handle overshoot from column ' + side);
+    check(selectedTextRects(range, layer).every(r => side ? r.left >= 259 : r.right < 259),
+      'preview crossed the gutter');
+    sel.removeAllRanges();
+  }
+  const sel = getSelection();
+  // A native long press can initially report a forward range even when
+  // the fingertip was on the right. Use the actual touch target in this case.
+  sel.setBaseAndExtent(cols[0][2], 0, cols[1][2], 8);
+  constrainColumnSelection(sel, null, cols[1][2].parentNode);
+  check(sel.toString() === cols[1][2].data.slice(0, 8), 'initial right-column long press');
+  sel.setBaseAndExtent(cols[0][6], 8, cols[1][0], 6);
+  constrainColumnSelection(sel, null);
+  check(sel.toString().includes('R1'), 'lost intentional column transition');
+  sel.removeAllRanges();
+  check(layer.contains(label), 'removed figure label');
+  result.textContent = 'PASS';
+</script>

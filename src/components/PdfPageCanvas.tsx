@@ -9,6 +9,11 @@ import {
   type StrokeSample,
 } from '../utils/strokeMath';
 import { normalizePdfText } from '../utils/textNormalize';
+import {
+  constrainColumnSelection,
+  prepareTextSelection,
+  selectedTextRects,
+} from '../utils/pdfTextSelection';
 import { mergeLineRects } from '../utils/rectMerge';
 
 export interface SelectionPayload {
@@ -213,7 +218,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const endOfContentRef = useRef<HTMLDivElement | null>(null);
   const liveSelSvgRef = useRef<SVGSVGElement | null>(null);
   const prevRangeRef = useRef<Range | null>(null);
-  const textSelectStartRef = useRef<{ x: number; y: number; pointerType: string } | null>(null);
+  const textSelectStartRef = useRef<{
+    x: number;
+    y: number;
+    pointerType: string;
+    target: Node;
+  } | null>(null);
   const lastSelectPointerTypeRef = useRef<string>('mouse');
   const selectionIdleTimerRef = useRef<number | null>(null);
   const contextEmitTimerRef = useRef<number | null>(null);
@@ -383,6 +393,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         });
         await textLayerInstance.render();
         if (cancelled) return;
+        prepareTextSelection(textDiv);
         // Official PDF.js sentinel dynamically repositioned during selection to prevent jumps
         const endDiv = document.createElement('div');
         endDiv.className = 'endOfContent';
@@ -1100,7 +1111,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     if (!svg || !container || !layer || !vp) return;
 
     const pageRect = container.getBoundingClientRect();
-    const clientRects = Array.from(range.getClientRects()).filter(
+    const clientRects = selectedTextRects(range, layer).filter(
       (r) =>
         r.width > 1.5 &&
         r.height > 1.5 &&
@@ -1204,16 +1215,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
 
-    const range = sel.getRangeAt(0);
     const layer = textLayerRef.current;
-    if (!layer || !layer.contains(range.commonAncestorContainer)) return null;
+    if (!layer || !layer.contains(sel.getRangeAt(0).commonAncestorContainer)) return null;
+    const range = constrainColumnSelection(sel, prevRangeRef.current);
 
     // Ignore line breaks & rejoin hyphenated words from PDF line wraps
     const text = normalizePdfText(sel.toString());
     if (!text) return null;
 
     const pageRect = containerRef.current.getBoundingClientRect();
-    const clientRects = Array.from(range.getClientRects()).filter(
+    const clientRects = selectedTextRects(range, layer).filter(
       (r) =>
         r.width > 1.5 &&
         r.height > 1.5 &&
@@ -1358,8 +1369,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       const layer = textLayerRef.current;
       if (!layer) return;
       try {
-        const range = sel.getRangeAt(0);
-        if (!layer.contains(range.commonAncestorContainer)) {
+        if (!layer.contains(sel.getRangeAt(0).commonAncestorContainer)) {
           clearLiveSelectionOverlay();
           if (!isPointerSelectingTextRef.current) {
             resetEndOfContent();
@@ -1367,6 +1377,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
+        const range = constrainColumnSelection(
+          sel, prevRangeRef.current, textSelectStartRef.current?.target,
+        );
         // Paint smooth merged per-line live selection preview (hides choppy word-by-word ::selection)
         paintLiveSelectionOverlay(range, toolMode);
 
@@ -1425,9 +1438,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const layer = textLayerRef.current;
         if (sel && !sel.isCollapsed && sel.rangeCount > 0 && layer) {
           try {
-            const range = sel.getRangeAt(0);
-            if (layer.contains(range.commonAncestorContainer)) {
-              paintLiveSelectionOverlay(range, toolMode);
+            if (layer.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+              paintLiveSelectionOverlay(constrainColumnSelection(sel, null, start?.target), toolMode);
               scheduleSelectionCommitRef.current(
                 toolMode === 'select' ? selectionTranslateDelayRef.current : 850,
               );
@@ -1798,7 +1810,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         onPointerDown={(e) => {
           const pointerType = e.pointerType || 'mouse';
           lastSelectPointerTypeRef.current = pointerType;
-          textSelectStartRef.current = { x: e.clientX, y: e.clientY, pointerType };
+          prevRangeRef.current = null;
+          textSelectStartRef.current = {
+            x: e.clientX, y: e.clientY, pointerType, target: e.target as Node,
+          };
           isPointerSelectingTextRef.current = true;
           if (selectionIdleTimerRef.current !== null) {
             window.clearTimeout(selectionIdleTimerRef.current);

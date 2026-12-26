@@ -10,9 +10,8 @@ import {
 import type { ReadingScope, ReadingImage } from '../types';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
 import {
+  AlertTriangle,
   Bot,
   Brain,
   Camera,
@@ -33,6 +32,7 @@ import {
   ImagePlus,
   Info,
   Languages,
+  ListChecks,
   Loader2,
   Lock,
   MapPin,
@@ -41,7 +41,9 @@ import {
   MoreHorizontal,
   NotebookPen,
   Paperclip,
+  Pencil,
   Plus,
+  RefreshCw,
   Send,
   Settings,
   Sparkles,
@@ -60,6 +62,7 @@ import {
   type FigureKind,
   type JournalBadge,
   type JournalRankInfo,
+  type NoteSyncConflict,
   type PaperNote,
   type PdfFigureItem,
   type ReadingProgress,
@@ -70,6 +73,7 @@ import {
   createEmptyChatSession,
   deleteCustomFigure,
   deriveSessionTitle,
+  getAnnotationsByAttachment,
   getChatHistory,
   getChatSessions,
   getCustomFiguresByAttachment,
@@ -79,11 +83,13 @@ import {
 } from '../services/db';
 import { LiveMarkdownEditor } from './LiveMarkdownEditor';
 import {
+  NoteConflictError,
   extractJournalBadges,
   formatDisplayTag,
   syncNoteToZotero,
   uploadMarkdownNoteAsAttachment,
 } from '../services/zotero';
+import { renderMarkdownWithMath } from '../utils/markdown';
 import { EASYSCHOLAR_FIELD_LABELS } from '../services/easyscholar';
 import {
   REASONING_EFFORT_OPTIONS,
@@ -125,7 +131,11 @@ interface RightAssistantDrawerProps {
   activeNoteId: string | null;
   onSelectActiveNote: (id: string | null) => void;
   onNotesChange: (next: PaperNote[]) => void;
-  onDeleteNote: (note: PaperNote) => Promise<void>;
+  onDeleteNote: (
+    note: PaperNote,
+    options?: { deleteRemote?: boolean; deleteLinkedAttachment?: boolean },
+  ) => Promise<string | void>;
+  onLibraryMutated?: () => void;
   onAppendToActiveNote: (markdownSnippet: string) => Promise<string>;
   onSwitchAttachment: (att: ZoteroItem) => void;
   onOpenMarkdownAttachment: (att: ZoteroItem) => void;
@@ -146,6 +156,7 @@ interface RightAssistantDrawerProps {
   onJumpToPage: (pageNumber: number, rects?: number[][]) => void;
   pdfDoc: PDFDocumentProxy | null;
   settings: AppSettings;
+  onUpdateSettings?: (next: AppSettings) => void;
   activeTab: DrawerTab;
   onTabChange: (tab: DrawerTab) => void;
   pendingQuote: { text: string; pageIndex: number; promptPrefix?: string; nonce: number } | null;
@@ -216,8 +227,7 @@ function formatSessionTime(ts: number): string {
 }
 
 function renderSafeMarkdown(md: string): string {
-  const html = marked.parse(md || '', { async: false, gfm: true, breaks: true }) as string;
-  return DOMPurify.sanitize(html);
+  return renderMarkdownWithMath(md || '', { enablePageLinks: false });
 }
 
 function DeepReading({ content, onAsk }: { content: string; onAsk: (section: string) => void }) {
@@ -284,6 +294,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   onSelectActiveNote,
   onNotesChange,
   onDeleteNote,
+  onLibraryMutated,
   onAppendToActiveNote,
   onSwitchAttachment,
   onOpenMarkdownAttachment,
@@ -295,6 +306,7 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   onJumpToPage, onRequestAiCapture, pendingImage, onClearImage,
   pdfDoc,
   settings,
+  onUpdateSettings,
   activeTab,
   onTabChange,
   pendingQuote,
@@ -386,6 +398,22 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
 
   // === 1.5 Docked Translation Tab State (Word + Screenshot VL OCR) ===
   const verifiedVlModels = useMemo(() => getVerifiedVisionModels(settings.ai), [settings.ai]);
+  const translationFontSize = Math.max(
+    11,
+    Math.min(24, Math.round(settings.translator.resultFontSize ?? 13)),
+  );
+  const adjustTranslationFontSize = (delta: number) => {
+    if (!onUpdateSettings) return;
+    const nextSize = Math.max(11, Math.min(24, translationFontSize + delta));
+    if (nextSize === translationFontSize) return;
+    onUpdateSettings({
+      ...settings,
+      translator: {
+        ...settings.translator,
+        resultFontSize: nextSize,
+      },
+    });
+  };
   const [transSourceText, setTransSourceText] = useState('');
   const [transSourcePage, setTransSourcePage] = useState<number | null>(null);
   const [transSourceRects, setTransSourceRects] = useState<number[][]>([]);
@@ -610,8 +638,19 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
   const [moreNoteMenuOpen, setMoreNoteMenuOpen] = useState(false);
   const [syncingNote, setSyncingNote] = useState(false);
   const [uploadingMd, setUploadingMd] = useState(false);
+  const [summarizingAnns, setSummarizingAnns] = useState(false);
   const [noteStatusMsg, setNoteStatusMsg] = useState<string | null>(null);
   const [chatToast, setChatToast] = useState<string | null>(null);
+  // Explicit note rename
+  const [renamingNote, setRenamingNote] = useState(false);
+  const [renameNoteDraft, setRenameNoteDraft] = useState('');
+  // Delete note confirmation modal
+  const [deleteNoteTarget, setDeleteNoteTarget] = useState<PaperNote | null>(null);
+  const [deleteLinkedAttChecked, setDeleteLinkedAttChecked] = useState(false);
+  const [deletingNote, setDeletingNote] = useState(false);
+  // HTTP 412 conflict resolution modal
+  const [noteConflict, setNoteConflict] = useState<NoteSyncConflict | null>(null);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
 
   // === 4. Item Info Tab State ===
   const [translatingTitle, setTranslatingTitle] = useState(false);
@@ -1156,38 +1195,260 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
     await putNote(updated);
   };
 
+  const handleRenameNote = async () => {
+    if (!activeNote) return;
+    const cleanTitle = renameNoteDraft.trim().slice(0, 60);
+    setRenamingNote(false);
+    if (!cleanTitle || cleanTitle === activeNote.title) return;
+
+    // Synchronize the first heading line in Markdown so Zotero native notes display the new name too
+    const lines = activeNote.markdown.replace(/\r\n/g, '\n').split('\n');
+    const firstTextIdx = lines.findIndex((l) => l.trim().length > 0 && !l.trim().startsWith('!['));
+    if (firstTextIdx >= 0 && /^#+\s*/.test(lines[firstTextIdx])) {
+      lines[firstTextIdx] = `# ${cleanTitle}`;
+    } else {
+      lines.unshift(`# ${cleanTitle}`, '');
+    }
+    const nextMd = lines.join('\n');
+    const updated: PaperNote = {
+      ...activeNote,
+      title: cleanTitle,
+      markdown: nextMd,
+      syncStatus: activeNote.zoteroKey ? 'pending_update' : 'pending_create',
+      updatedAt: Date.now(),
+    };
+    onNotesChange(notes.map((n) => (n.id === updated.id ? updated : n)));
+    await putNote(updated);
+    setNoteStatusMsg(
+      updated.zoteroKey || updated.attachmentKey
+        ? `已重命名为《${cleanTitle}》，点击「保存到 Zotero」或更新 .md 附件即可同步远端`
+        : `已重命名为《${cleanTitle}》`,
+    );
+  };
+
   const handleSyncNoteToZotero = async () => {
     if (!activeNote) return;
     setSyncingNote(true);
     setNoteStatusMsg(null);
     try {
-      const saved = await syncNoteToZotero(settings, activeNote);
-      onNotesChange(notes.map((n) => (n.id === saved.id ? saved : n)));
-      setNoteStatusMsg('已保存到 Zotero（可在电脑端 Zotero 条目下直接查看与编辑）');
+      const res = await syncNoteToZotero(settings, activeNote);
+      onNotesChange(notes.map((n) => (n.id === res.note.id ? res.note : n)));
+      if (res.splitCount > 1) {
+        setNoteStatusMsg(
+          `内容超过 Zotero 单条 250KB 上限，已自动拆分为 ${res.splitCount} 篇关联子笔记同步（在本应用内自动合并显示）${
+            res.compressedImages > 0 ? `，并压缩了 ${res.compressedImages} 张截图` : ''
+          }`,
+        );
+      } else if (res.compressedImages > 0) {
+        setNoteStatusMsg(
+          `已自动压缩 ${res.compressedImages} 张截图并保存到 Zotero（本地原图未受影响）`,
+        );
+      } else {
+        setNoteStatusMsg('已保存到 Zotero（可在电脑端 Zotero 条目下直接查看与编辑）');
+      }
     } catch (err) {
-      setNoteStatusMsg(err instanceof Error ? err.message : '同步失败');
+      if (err instanceof NoteConflictError) {
+        setNoteConflict(err.conflict);
+      } else {
+        setNoteStatusMsg(err instanceof Error ? err.message : '同步失败');
+      }
     } finally {
       setSyncingNote(false);
     }
   };
 
-  const handleUploadNoteAsMdAttachment = async () => {
+  const handleResolveNoteConflict = async (action: 'pull_remote' | 'overwrite_remote' | 'save_as_new') => {
+    if (!noteConflict) return;
+    setResolvingConflict(true);
+    setNoteStatusMsg(null);
+    try {
+      if (action === 'pull_remote') {
+        const pulled: PaperNote = {
+          ...noteConflict.note,
+          zoteroKey: noteConflict.remoteKey,
+          zoteroVersion: noteConflict.remoteVersion,
+          title: noteConflict.remoteTitle,
+          markdown: noteConflict.remoteMarkdown,
+          html: noteConflict.remoteHtml,
+          syncStatus: 'synced',
+          updatedAt: Date.now(),
+        };
+        await putNote(pulled);
+        onNotesChange(notes.map((n) => (n.id === pulled.id ? pulled : n)));
+        setNoteConflict(null);
+        setNoteStatusMsg('已拉取 Zotero 远端最新版本覆盖本地笔记');
+      } else if (action === 'overwrite_remote') {
+        const res = await syncNoteToZotero(settings, noteConflict.note, {
+          forceOverwrite: true,
+          remoteVersion: noteConflict.remoteVersion,
+        });
+        onNotesChange(notes.map((n) => (n.id === res.note.id ? res.note : n)));
+        setNoteConflict(null);
+        setNoteStatusMsg(
+          res.splitCount > 1
+            ? `已用本地内容覆盖 Zotero 远端（自动拆分为 ${res.splitCount} 篇关联子笔记）`
+            : '已用本地内容强制覆盖 Zotero 远端版本',
+        );
+      } else {
+        // Save local edits as a brand-new Zotero note, AND preserve remote version as its own local note!
+        const localCopyNote: PaperNote = {
+          ...noteConflict.note,
+          title: `${noteConflict.note.title} (本机副本)`.slice(0, 60),
+          zoteroKey: undefined,
+          zoteroVersion: undefined,
+          continuationKeys: undefined,
+          splitGroupId: undefined,
+        };
+        const res = await syncNoteToZotero(settings, localCopyNote, { saveAsNew: true });
+        const remoteKept: PaperNote = {
+          ...noteConflict.note,
+          zoteroKey: noteConflict.remoteKey,
+          zoteroVersion: noteConflict.remoteVersion,
+          title: noteConflict.remoteTitle,
+          markdown: noteConflict.remoteMarkdown,
+          html: noteConflict.remoteHtml,
+          syncStatus: 'synced',
+          updatedAt: Date.now() - 1,
+        };
+        await putNote(remoteKept);
+        const nextList = [
+          res.note,
+          ...notes.map((n) => (n.id === remoteKept.id ? remoteKept : n)),
+        ];
+        onNotesChange(nextList);
+        onSelectActiveNote(res.note.id);
+        setNoteConflict(null);
+        setNoteStatusMsg(`已将本地改动另存为新 Zotero 笔记《${res.note.title}》，远端原笔记已完整保留`);
+      }
+    } catch (err) {
+      setNoteStatusMsg(err instanceof Error ? err.message : '冲突处理失败');
+    } finally {
+      setResolvingConflict(false);
+    }
+  };
+
+  const handleUploadNoteAsMdAttachment = async (forceCreateNew = false) => {
     if (!activeNote) return;
     setMoreNoteMenuOpen(false);
     setUploadingMd(true);
     setNoteStatusMsg(null);
     try {
+      const existingAtt =
+        !forceCreateNew && activeNote.attachmentKey
+          ? { key: activeNote.attachmentKey, version: activeNote.attachmentVersion }
+          : undefined;
       const res = await uploadMarkdownNoteAsAttachment(
         settings,
         paper.key,
         activeNote.title,
         activeNote.markdown,
+        existingAtt,
       );
-      setNoteStatusMsg(`已另存为 .md 文件附件（${res.filename}）并上传至 WebDAV`);
+      const updatedNote: PaperNote = {
+        ...activeNote,
+        attachmentKey: res.attachmentKey,
+        attachmentVersion: res.attachmentVersion,
+        attachmentFilename: res.filename,
+        updatedAt: Date.now(),
+      };
+      await putNote(updatedNote);
+      onNotesChange(notes.map((n) => (n.id === updatedNote.id ? updatedNote : n)));
+      onLibraryMutated?.();
+      setNoteStatusMsg(
+        res.updatedInPlace
+          ? `已原地覆盖更新 .md 附件（${res.filename}）并同步至 Zotero / WebDAV`
+          : `已创建 .md 文件附件（${res.filename}）并关联当前笔记（后续可直接原地覆盖更新）`,
+      );
     } catch (err) {
       setNoteStatusMsg(err instanceof Error ? err.message : '上传附件失败');
     } finally {
       setUploadingMd(false);
+    }
+  };
+
+  const handleSummarizeAnnotationsToNote = async () => {
+    setMoreNoteMenuOpen(false);
+    setSummarizingAnns(true);
+    setNoteStatusMsg(null);
+    try {
+      const allAnns = await getAnnotationsByAttachment(activeAttachmentKey);
+      const valid = allAnns
+        .filter((a) => a.syncStatus !== 'pending_delete')
+        .filter((a) => Boolean(a.text?.trim() || a.comment?.trim() || a.type === 'image'))
+        .sort((a, b) => a.pageIndex - b.pageIndex || a.updatedAt - b.updatedAt);
+
+      if (valid.length === 0) {
+        setNoteStatusMsg('当前 PDF 暂无可汇总的高亮、下划线或文字批注');
+        return;
+      }
+
+      const typeLabel: Record<string, string> = {
+        highlight: '高亮',
+        underline: '下划线',
+        note: '便签',
+        text: '文字',
+        image: '区域框选',
+        ink: '手写备注',
+      };
+
+      const grouped = new Map<number, typeof valid>();
+      for (const a of valid) {
+        const p = (a.pageIndex ?? 0) + 1;
+        const arr = grouped.get(p) || [];
+        arr.push(a);
+        grouped.set(p, arr);
+      }
+
+      const sections: string[] = [
+        `## 高亮与批注汇总（共 ${valid.length} 条）`,
+        '',
+      ];
+
+      for (const [pageNum, list] of Array.from(grouped.entries()).sort((a, b) => a[0] - b[0])) {
+        sections.push(`### [第 ${pageNum} 页](#page=${pageNum})`);
+        for (const a of list) {
+          const kind = typeLabel[a.type] || '批注';
+          const textClean = (a.text || '').replace(/\s+/g, ' ').trim();
+          const commentClean = (a.comment || '').trim();
+          if (textClean) {
+            sections.push(`> ${textClean} — [${kind} · p.${pageNum}](#page=${pageNum})`);
+          } else {
+            sections.push(`- **[${kind} · p.${pageNum}](#page=${pageNum})**`);
+          }
+          if (commentClean) {
+            sections.push(`  - **批注**：${commentClean}`);
+          }
+        }
+        sections.push('');
+      }
+
+      const snippet = sections.join('\n').trim();
+      const targetTitle = await onAppendToActiveNote(snippet);
+      setNoteStatusMsg(`已汇总 ${valid.length} 条批注至《${targetTitle}》（点击蓝底页码可直接跳回 PDF 原页）`);
+    } catch (err) {
+      setNoteStatusMsg(err instanceof Error ? err.message : '汇总批注失败');
+    } finally {
+      setSummarizingAnns(false);
+    }
+  };
+
+  const handleConfirmDeleteNote = async (deleteRemote: boolean) => {
+    if (!deleteNoteTarget) return;
+    setDeletingNote(true);
+    try {
+      const msg = await onDeleteNote(deleteNoteTarget, {
+        deleteRemote,
+        deleteLinkedAttachment: deleteRemote && deleteLinkedAttChecked,
+      });
+      setDeleteNoteTarget(null);
+      setDeleteLinkedAttChecked(false);
+      setNoteStatusMsg(
+        msg || (deleteRemote ? '已从本地与 Zotero 同步删除该笔记' : '已删除该本地笔记'),
+      );
+    } catch (err) {
+      setNoteStatusMsg(err instanceof Error ? err.message : '删除笔记失败');
+    } finally {
+      setDeletingNote(false);
     }
   };
 
@@ -2013,18 +2274,48 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
       {/* === TAB 1.5: DOCKED TRANSLATION (WORD TRANSLATE + SCREENSHOT VL OCR) === */}
       {activeTab === 'translate' && (
         <div className="flex flex-1 flex-col overflow-y-auto thin-scroll p-3 space-y-3 text-xs">
-          {/* Status Tip + 1-tap Screenshot Translate Trigger */}
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2">
+          {/* Status Tip + Shared Translation Font Size + 1-tap Screenshot Translate Trigger */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2">
             <span className="text-[11px] text-sky-900">
               停靠翻译模式：在 PDF 划词将直接在此翻译，<strong>不再弹窗遮挡</strong>。
             </span>
-            <button
-              onClick={onRequestScreenshotTranslate}
-              className="flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700"
-            >
-              <Camera className="h-3.5 w-3.5" />
-              <span>截图翻译</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onUpdateSettings && (
+                <div
+                  className="inline-flex items-center rounded-lg border border-sky-200 bg-white px-1 py-0.5 text-[11px] text-slate-700"
+                  title="调整译文字号（仅影响翻译结果文本，侧边栏与弹窗同步）"
+                >
+                  <button
+                    type="button"
+                    disabled={translationFontSize <= 11}
+                    onClick={() => adjustTranslationFontSize(-1)}
+                    className="rounded px-1.5 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-35"
+                    title="缩小译文字号"
+                  >
+                    A-
+                  </button>
+                  <span className="px-1 font-mono text-[10px] text-slate-500">
+                    {translationFontSize}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={translationFontSize >= 24}
+                    onClick={() => adjustTranslationFontSize(1)}
+                    className="rounded px-1.5 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-35"
+                    title="放大译文字号"
+                  >
+                    A+
+                  </button>
+                </div>
+              )}
+              <button
+                onClick={onRequestScreenshotTranslate}
+                className="flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>截图翻译</span>
+              </button>
+            </div>
           </div>
 
           {transToast && (
@@ -2134,7 +2425,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 </div>
                 {transError && <p className="text-rose-600">{transError}</p>}
                 {transResult && (
-                  <div className="select-text whitespace-pre-wrap leading-relaxed text-slate-800">
+                  <div
+                    className="select-text whitespace-pre-wrap text-slate-800"
+                    style={{ fontSize: `${translationFontSize}px`, lineHeight: 1.65 }}
+                  >
                     {transResult}
                   </div>
                 )}
@@ -2306,7 +2600,10 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                     <p className="whitespace-pre-wrap text-rose-600">{dockedShotState.error}</p>
                   )}
                   {dockedShotState.result && (
-                    <div className="select-text whitespace-pre-wrap leading-relaxed text-slate-800">
+                    <div
+                      className="select-text whitespace-pre-wrap text-slate-800"
+                      style={{ fontSize: `${translationFontSize}px`, lineHeight: 1.65 }}
+                    >
                       {dockedShotState.result}
                     </div>
                   )}
@@ -2525,24 +2822,73 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
             if (moreNoteMenuOpen) setMoreNoteMenuOpen(false);
           }}
         >
-          {/* Clean Top Bar: Note Selector + New Menu + Edit Mode Toggle */}
+          {/* Clean Top Bar: Note Selector + Explicit Rename + New Menu + Edit Mode Toggle */}
           <div className="flex items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50/80 px-2.5 py-2">
-            <select
-              value={activeNoteId || ''}
-              onChange={(e) => onSelectActiveNote(e.target.value)}
-              className="flex-1 min-w-0 truncate rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
-            >
-              {notes.length === 0 ? (
-                <option value="">暂无笔记（点击新建）</option>
-              ) : (
-                notes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    [{n.authorType === 'ai' ? 'AI' : '我'}] {n.title}{' '}
-                    {n.syncStatus === 'synced' ? '✓' : '●'}
-                  </option>
-                ))
-              )}
-            </select>
+            {renamingNote && activeNote ? (
+              <div className="flex flex-1 min-w-0 items-center gap-1">
+                <input
+                  type="text"
+                  value={renameNoteDraft}
+                  onChange={(e) => setRenameNoteDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleRenameNote();
+                    if (e.key === 'Escape') setRenamingNote(false);
+                  }}
+                  autoFocus
+                  placeholder="输入新笔记名称"
+                  className="flex-1 min-w-0 rounded-xl border border-blue-400 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleRenameNote()}
+                  title="确认重命名"
+                  className="shrink-0 rounded-xl bg-blue-600 p-1.5 text-white hover:bg-blue-700"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRenamingNote(false)}
+                  title="取消"
+                  className="shrink-0 rounded-xl border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <>
+                <select
+                  value={activeNoteId || ''}
+                  onChange={(e) => onSelectActiveNote(e.target.value)}
+                  className="flex-1 min-w-0 truncate rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                >
+                  {notes.length === 0 ? (
+                    <option value="">暂无笔记（点击新建）</option>
+                  ) : (
+                    notes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        [{n.authorType === 'ai' ? 'AI' : '我'}] {n.title}{' '}
+                        {n.syncStatus === 'synced' ? '✓' : '●'}
+                      </option>
+                    ))
+                  )}
+                </select>
+
+                {activeNote && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameNoteDraft(activeNote.title);
+                      setRenamingNote(true);
+                    }}
+                    title="重命名当前笔记"
+                    className="shrink-0 rounded-xl border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            )}
 
             {/* + 新建 Dropdown */}
             <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -2605,34 +2951,54 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
 
           {activeNote ? (
             <>
-              {/* Subtle Note Ownership + Sync State Strip */}
-              <div className="flex items-center justify-between border-b border-slate-100 px-3 py-1 text-[11px]">
-                {activeNote.authorType === 'ai' ? (
-                  <span className="inline-flex items-center gap-1 font-medium text-violet-700">
-                    <Sparkles className="h-3 w-3" />
-                    AI 自建笔记
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 font-medium text-slate-600">
-                    <Lock className="h-3 w-3" />
-                    我的笔记（AI 不可修改）
-                  </span>
-                )}
+              {/* Subtle Note Ownership + Linked Attachment + Sync State Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-100 px-3 py-1 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  {activeNote.authorType === 'ai' ? (
+                    <span className="inline-flex items-center gap-1 font-medium text-violet-700 shrink-0">
+                      <Sparkles className="h-3 w-3" />
+                      AI 自建笔记
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 font-medium text-slate-600 shrink-0">
+                      <Lock className="h-3 w-3" />
+                      我的笔记
+                    </span>
+                  )}
+                  {activeNote.attachmentKey && (
+                    <span
+                      title={`已关联 Zotero .md 附件：${activeNote.attachmentFilename || activeNote.attachmentKey}`}
+                      className="inline-flex items-center gap-0.5 truncate max-w-[140px] rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700"
+                    >
+                      <Paperclip className="h-2.5 w-2.5 shrink-0" />
+                      <span className="truncate">{activeNote.attachmentFilename || '.md 附件'}</span>
+                    </span>
+                  )}
+                  {activeNote.continuationKeys && activeNote.continuationKeys.length > 0 && (
+                    <span
+                      title="此超长笔记在 Zotero 中已自动分卷同步，本应用内无缝合并"
+                      className="rounded-md bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 shrink-0"
+                    >
+                      {activeNote.continuationKeys.length + 1} 卷同步
+                    </span>
+                  )}
+                </div>
                 <span
                   className={
-                    activeNote.syncStatus === 'synced' ? 'text-emerald-600' : 'text-amber-600'
+                    activeNote.syncStatus === 'synced' ? 'text-emerald-600 shrink-0' : 'text-amber-600 shrink-0'
                   }
                 >
                   {activeNote.syncStatus === 'synced' ? '已同步 Zotero' : '本地有修改'}
                 </span>
               </div>
 
-              {/* Live Block-Rendered Editor (Read mode by default; Live Rendered Editing when enabled!) */}
+              {/* Live Block-Rendered Editor (KaTeX + Clickable Page-Jump + Screenshot Support!) */}
               <LiveMarkdownEditor
                 markdown={activeNote.markdown}
                 editing={noteEditing}
                 onChange={(md) => void handleUpdateNoteMarkdown(md)}
                 onRequestPdfScreenshot={onRequestNoteScreenshot}
+                onJumpToPage={(pageNum) => onJumpToPage(pageNum)}
               />
 
               {noteStatusMsg && (
@@ -2641,13 +3007,13 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 </div>
               )}
 
-              {/* User-Friendly Bottom Bar: 1 Clear Primary Sync Button + More Menu */}
-              <div className="flex items-center gap-2 border-t border-slate-200 bg-slate-50 p-2.5">
+              {/* User-Friendly Bottom Bar: Sync + Summarize + Screenshot + More Menu */}
+              <div className="flex items-center gap-1.5 border-t border-slate-200 bg-slate-50 p-2.5">
                 <button
                   onClick={() => void handleSyncNoteToZotero()}
                   disabled={syncingNote}
-                  title="保存为 Zotero 条目下的原生笔记，电脑端 Zotero 可直接查看与编辑"
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                  title="保存为 Zotero 条目下的原生笔记（超 250KB 时自动压缩图片并无缝分卷同步）"
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-2.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
                 >
                   {syncingNote ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2658,9 +3024,23 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                 </button>
 
                 <button
+                  onClick={() => void handleSummarizeAnnotationsToNote()}
+                  disabled={summarizingAnns}
+                  title="一键汇总当前 PDF 的高亮、下划线和批注到笔记（附可点击回跳页码）"
+                  className="flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                >
+                  {summarizingAnns ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ListChecks className="h-3.5 w-3.5" />
+                  )}
+                  <span>汇总批注</span>
+                </button>
+
+                <button
                   onClick={onRequestNoteScreenshot}
                   title="框选左侧 PDF 截图直接插入此笔记"
-                  className="flex items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2.5 py-2 text-xs font-medium text-violet-700 hover:bg-violet-100"
+                  className="flex items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2 py-2 text-xs font-medium text-violet-700 hover:bg-violet-100"
                 >
                   <Camera className="h-3.5 w-3.5" />
                   <span>截PDF</span>
@@ -2681,19 +3061,49 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                   </button>
 
                   {moreNoteMenuOpen && (
-                    <div className="absolute bottom-11 right-0 z-40 w-60 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl text-xs">
-                      <button
-                        onClick={() => void handleUploadNoteAsMdAttachment()}
-                        className="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
-                      >
-                        <Paperclip className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" />
-                        <div>
-                          <div className="font-medium">另存为 .md 文件附件</div>
-                          <div className="text-[10px] text-slate-400">
-                            打包上传至 WebDAV，供 Obsidian 等软件打开
+                    <div className="absolute bottom-11 right-0 z-40 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl text-xs">
+                      {activeNote.attachmentKey ? (
+                        <>
+                          <button
+                            onClick={() => void handleUploadNoteAsMdAttachment(false)}
+                            className="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
+                          >
+                            <RefreshCw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" />
+                            <div>
+                              <div className="font-medium">覆盖更新已关联 .md 附件</div>
+                              <div className="text-[10px] text-slate-400">
+                                原地更新内容并同步改名为《{activeNote.title}.md》
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            onClick={() => void handleUploadNoteAsMdAttachment(true)}
+                            className="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
+                          >
+                            <Paperclip className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                            <div>
+                              <div className="font-medium">另存为新的 .md 附件副本</div>
+                              <div className="text-[10px] text-slate-400">
+                                不影响原附件，新建一份 .md 上传至 WebDAV
+                              </div>
+                            </div>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => void handleUploadNoteAsMdAttachment(false)}
+                          className="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
+                        >
+                          <Paperclip className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" />
+                          <div>
+                            <div className="font-medium">保存为 .md 文件附件</div>
+                            <div className="text-[10px] text-slate-400">
+                              上传至 WebDAV（无 250KB 限制），后续支持原地更新与改名
+                            </div>
                           </div>
-                        </div>
-                      </button>
+                        </button>
+                      )}
+
                       <button
                         onClick={handleDownloadNoteMd}
                         className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100"
@@ -2701,17 +3111,19 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                         <Download className="h-3.5 w-3.5 shrink-0 text-slate-500" />
                         <span>下载 .md 到本机</span>
                       </button>
+
                       <div className="my-1 h-px bg-slate-100" />
+
                       <button
-                        onClick={async () => {
+                        onClick={() => {
                           setMoreNoteMenuOpen(false);
-                          await onDeleteNote(activeNote);
-                          setNoteStatusMsg('已删除该本地笔记');
+                          setDeleteLinkedAttChecked(false);
+                          setDeleteNoteTarget(activeNote);
                         }}
                         className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-rose-600 hover:bg-rose-50"
                       >
                         <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                        <span>删除当前笔记</span>
+                        <span>删除当前笔记...</span>
                       </button>
                     </div>
                   )}
@@ -2722,9 +3134,9 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
               <FilePlus2 className="h-8 w-8 text-slate-300" />
               <p className="text-xs text-slate-500">
-                当前论文暂无笔记。支持实时渲染编辑、插入 PDF 截图，以及一键保存到 Zotero。
+                当前论文暂无笔记。支持 KaTeX 公式、实时渲染编辑、一键汇总批注、插入 PDF 截图，以及同步 Zotero。
               </p>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap justify-center gap-2">
                 <button
                   onClick={() => void handleCreateNote('user')}
                   className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
@@ -2736,6 +3148,13 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
                   className="rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-violet-700"
                 >
                   新建 AI 笔记
+                </button>
+                <button
+                  onClick={() => void handleSummarizeAnnotationsToNote()}
+                  disabled={summarizingAnns}
+                  className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                >
+                  从高亮批注生成笔记
                 </button>
               </div>
             </div>
@@ -3001,6 +3420,181 @@ export const RightAssistantDrawer: React.FC<RightAssistantDrawerProps> = ({
               </pre>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Delete Note Confirmation Modal */}
+      {deleteNoteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm"
+          onClick={() => !deletingNote && setDeleteNoteTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600">
+                <Trash2 className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900">确认删除笔记？</h3>
+                <p className="mt-1 text-slate-600 leading-relaxed">
+                  即将删除笔记「<span className="font-semibold text-slate-800">{deleteNoteTarget.title}</span>」。
+                </p>
+                {deleteNoteTarget.zoteroKey ? (
+                  <p className="mt-1 text-[11px] text-amber-700">
+                    此笔记已同步至 Zotero：若仅删除本地，下次全量同步或远端修改时可能会重新拉回；选择「同时删除 Zotero 端」将彻底移除（离线时自动排队待删）。
+                  </p>
+                ) : (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    此笔记尚未同步到 Zotero，删除后不可恢复。
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {deleteNoteTarget.attachmentKey && (
+              <label className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteLinkedAttChecked}
+                  onChange={(e) => setDeleteLinkedAttChecked(e.target.checked)}
+                  className="rounded border-slate-300 text-rose-600"
+                />
+                <span>
+                  同时删除关联的 Zotero / WebDAV 附件《{deleteNoteTarget.attachmentFilename || '.md'}》
+                </span>
+              </label>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingNote}
+                onClick={() => setDeleteNoteTarget(null)}
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-medium text-slate-600 hover:bg-slate-100"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deletingNote}
+                onClick={() => void handleConfirmDeleteNote(false)}
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+              >
+                仅删除本地
+              </button>
+              {(deleteNoteTarget.zoteroKey || deleteNoteTarget.attachmentKey) && (
+                <button
+                  type="button"
+                  disabled={deletingNote}
+                  onClick={() => void handleConfirmDeleteNote(true)}
+                  className="inline-flex items-center gap-1 rounded-xl bg-rose-600 px-3.5 py-2 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {deletingNote && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>同时删除 Zotero 端</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* HTTP 412 Note Sync Conflict Resolution Modal */}
+      {noteConflict && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-sm"
+          onClick={() => !resolvingConflict && setNoteConflict(null)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/90 px-5 py-3.5">
+              <div className="flex items-center gap-2 text-amber-900">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                <div>
+                  <h3 className="text-sm font-bold">检测到 Zotero 笔记版本冲突</h3>
+                  <p className="text-[11px] text-amber-800/80">
+                    电脑端 Zotero 与本机同时修改了同一条笔记，请选择保留方式：
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={resolvingConflict}
+                onClick={() => setNoteConflict(null)}
+                className="rounded-lg p-1 text-amber-700 hover:bg-amber-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 overflow-y-auto p-4 thin-scroll">
+              <div className="flex flex-col rounded-2xl border border-blue-200 bg-blue-50/30 p-3">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="font-bold text-blue-800">本机修改版本</span>
+                  <span className="text-[10px] text-slate-500">
+                    {noteConflict.note.markdown.length} 字
+                  </span>
+                </div>
+                <div className="mb-1 font-semibold text-slate-800 truncate">
+                  {noteConflict.note.title}
+                </div>
+                <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl bg-white p-2.5 font-mono text-[11px] leading-relaxed text-slate-700 border border-slate-200/70 thin-scroll">
+                  {noteConflict.note.markdown.slice(0, 1800)}
+                  {noteConflict.note.markdown.length > 1800 ? '\n...(已截断预览)' : ''}
+                </pre>
+              </div>
+
+              <div className="flex flex-col rounded-2xl border border-emerald-200 bg-emerald-50/30 p-3">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="font-bold text-emerald-800">
+                    Zotero 远端版本 (v{noteConflict.remoteVersion})
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    {noteConflict.remoteMarkdown.length} 字
+                  </span>
+                </div>
+                <div className="mb-1 font-semibold text-slate-800 truncate">
+                  {noteConflict.remoteTitle}
+                </div>
+                <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl bg-white p-2.5 font-mono text-[11px] leading-relaxed text-slate-700 border border-slate-200/70 thin-scroll">
+                  {noteConflict.remoteMarkdown.slice(0, 1800)}
+                  {noteConflict.remoteMarkdown.length > 1800 ? '\n...(已截断预览)' : ''}
+                </pre>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
+              <button
+                type="button"
+                disabled={resolvingConflict}
+                onClick={() => void handleResolveNoteConflict('pull_remote')}
+                className="rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+              >
+                拉取远端（放弃本地修改）
+              </button>
+              <button
+                type="button"
+                disabled={resolvingConflict}
+                onClick={() => void handleResolveNoteConflict('overwrite_remote')}
+                className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+              >
+                覆盖远端（保留本机修改）
+              </button>
+              <button
+                type="button"
+                disabled={resolvingConflict}
+                onClick={() => void handleResolveNoteConflict('save_as_new')}
+                className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3.5 py-2 font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {resolvingConflict && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>另存为新笔记（两边都保留）</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

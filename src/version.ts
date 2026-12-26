@@ -1,5 +1,5 @@
-export const APP_VERSION = '1.2.1';
-export const APP_VERSION_NAME = 'v1.2.1';
+export const APP_VERSION = '1.3.1';
+export const APP_VERSION_NAME = 'v1.3.1';
 export const APP_RELEASE_DATE = '2026-12-26';
 
 export interface VersionChangelogItem {
@@ -10,6 +10,27 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v1.3.1',
+    date: APP_RELEASE_DATE,
+    title: '译文字号同步调节 & 翻译弹窗可自由拖动',
+    highlights: [
+      '新增译文字号快捷调节（11px ~ 24px），仅作用于翻译结果文本，侧边栏、划词浮窗、截图翻译弹窗与设置页实时同步一致',
+      '划词翻译浮窗顶部新增拖动条、截图翻译弹窗支持按住标题栏自由拖动位置（兼容手指、触控笔与鼠标，自动限位防拖出屏幕）',
+    ],
+  },
+  {
+    version: 'v1.3.0',
+    date: APP_RELEASE_DATE,
+    title: '笔记双向同步闭环、KaTeX 公式、阅读进度同步与数据备份',
+    highlights: [
+      '笔记支持显式重命名、二次确认删除并同步删除 Zotero 端（离线自动排队待删），以及电脑端/平板冲突（HTTP 412）三选一弹窗',
+      '.md 附件支持原地编辑、重命名与覆盖更新至 Zotero / WebDAV，并可载入右侧笔记栏联动管理',
+      '增量同步补齐 Zotero /deleted 远端删除清理；阅读进度与状态实现双向同步（识别 Extra、Read_Status 及已有 PDF 批注）',
+      '全站集成 KaTeX 数学公式渲染；新增高亮/批注一键汇总成笔记与蓝底页码点击回跳 PDF',
+      '截图采集限分辨率压缩，超长笔记超 Zotero 250KB 上限时自动无感分卷同步与合并；支持文献库标签/分类/阅读状态写回 Zotero 与本地配置数据 JSON 备份恢复',
+    ],
+  },
   {
     version: 'v1.2.1',
     date: APP_RELEASE_DATE,

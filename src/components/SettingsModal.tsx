@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -9,6 +10,7 @@ import {
   Check,
   CheckCircle2,
   Cloud,
+  Download,
   Eraser,
   Eye,
   Feather,
@@ -34,6 +36,7 @@ import {
   Type,
   Underline,
   Undo2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -58,9 +61,12 @@ import {
   clearAllCachedPdfs,
   clearAllJournalRankCaches,
   clearAllTranslationCaches,
+  exportLocalBackup,
   getLocalCacheStats,
+  importLocalBackup,
   type LocalCacheStats,
 } from '../services/db';
+import { isNativeApp } from '../services/http';
 import { APP_RELEASE_DATE, APP_VERSION_NAME, VERSION_CHANGELOG } from '../version';
 
 export type SettingsTab =
@@ -171,6 +177,90 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [cacheStats, setCacheStats] = useState<LocalCacheStats | null>(null);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
+  const [backupIncludeSecrets, setBackupIncludeSecrets] = useState(true);
+  const [restoreMode, setRestoreMode] = useState<'merge' | 'overwrite'>('merge');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportBackup = async () => {
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const payload = await exportLocalBackup({ includeSecrets: backupIncludeSecrets });
+      const jsonStr = JSON.stringify(payload, null, 2);
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filename = `zotink-backup-${stamp}.json`;
+
+      if (isNativeApp()) {
+        try {
+          await Filesystem.writeFile({
+            path: `ZotInk/${filename}`,
+            data: jsonStr,
+            directory: Directory.Documents,
+            encoding: Encoding.UTF8,
+            recursive: true,
+          });
+          setBackupMsg({
+            ok: true,
+            text: `已导出完整备份至 Documents/ZotInk/${filename}（含 ${payload.notes.length} 条笔记、${payload.annotations.length} 条批注、${payload.readingProgress.length} 条阅读进度、${payload.chatSessions.length} 组对话）`,
+          });
+          return;
+        } catch {
+          // Fall back to browser download if Documents permission is unavailable
+        }
+      }
+
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setBackupMsg({
+        ok: true,
+        text: `已下载备份文件 ${filename}（含 ${payload.notes.length} 条笔记、${payload.annotations.length} 条批注、${payload.readingProgress.length} 条阅读进度、${payload.chatSessions.length} 组对话）`,
+      });
+    } catch (err) {
+      setBackupMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '导出备份失败',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await importLocalBackup(parsed, restoreMode);
+      refreshCacheStats();
+      onCacheCleared();
+      if (parsed && typeof parsed === 'object' && 'settings' in parsed && (parsed as { settings?: AppSettings }).settings) {
+        setDraft(structuredClone((parsed as { settings: AppSettings }).settings));
+      }
+      setBackupMsg({
+        ok: true,
+        text: `恢复成功（${restoreMode === 'merge' ? '合并模式' : '覆盖模式'}）：${
+          res.settingsRestored ? '已恢复配置，' : ''
+        }笔记 ${res.notes} 条、批注 ${res.annotations} 条、阅读进度 ${res.readingProgress} 条、AI 对话 ${res.chatSessions} 组、自选图表 ${res.customFigures} 个`,
+      });
+    } catch (err) {
+      setBackupMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '恢复备份失败，请确认 JSON 文件格式正确',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab);
@@ -710,9 +800,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3">
                     <label className="flex items-start justify-between gap-2 cursor-pointer">
                       <div>
-                        <div className="font-semibold text-slate-700">阅读进度同步到 Zotero Extra</div>
+                        <div className="font-semibold text-slate-700">双向同步阅读进度与状态到 Zotero Extra</div>
                         <p className="mt-1 text-[11px] text-slate-400">
-                          本机默认永久记录阅读页码与百分比；开启后同时写入 Zotero 条目的 Extra 字段方便跨设备同步。
+                          拉取 Zotero 时自动识别 Extra 中的 readingProgress / Read_Status（兼容 zotero-reading-list）及已有 PDF 批注；开启后阅读翻页也会自动回写到 Zotero 条目的 Extra 字段。
                         </p>
                       </div>
                       <input
@@ -972,6 +1062,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <p className="text-[11px] text-slate-400">
                       选中文段停止拖动后等待该时长再触发翻译及浮动弹窗（展开右侧「翻译」栏时仅更新侧栏，不会弹窗）。平板上若常需微调选区水滴，可适当调大。
                     </p>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-semibold text-slate-700">
+                        译文字号（仅调整翻译结果文本，侧边栏与弹窗同步）
+                      </label>
+                      <span className="rounded-md bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-700">
+                        {draft.translator.resultFontSize ?? 13} px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={11}
+                      max={24}
+                      step={1}
+                      value={draft.translator.resultFontSize ?? 13}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          translator: {
+                            ...draft.translator,
+                            resultFontSize: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-blue-600 cursor-pointer"
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[12, 13, 15, 17, 20].map((sz) => {
+                        const active = (draft.translator.resultFontSize ?? 13) === sz;
+                        return (
+                          <button
+                            key={sz}
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                translator: {
+                                  ...draft.translator,
+                                  resultFontSize: sz,
+                                },
+                              })
+                            }
+                            className={`rounded-lg border px-2 py-0.5 text-[11px] transition ${
+                              active
+                                ? 'border-blue-500 bg-blue-600 text-white font-medium'
+                                : 'border-slate-200 bg-white text-slate-600 hover:border-blue-300'
+                            }`}
+                          >
+                            {sz}px
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div>
@@ -1879,6 +2024,104 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                   {cacheMsg && <p className="text-emerald-700">{cacheMsg}</p>}
+                </section>
+
+                {/* Local Config & Data Backup / Restore */}
+                <section className="rounded-2xl border border-blue-200/80 bg-blue-50/30 p-4 space-y-3">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                    <Save className="h-4 w-4 text-blue-600" />
+                    <span>本地配置与数据备份 / 恢复</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    一键导出/恢复本机所有设置（Zotero、WebDAV、AI 供应商与模型、翻译与画笔偏好）、本地笔记、批注、阅读进度、AI 对话历史及自定义图表，方便重装 APK 或换机迁移（不含大体积离线 PDF 缓存）。
+                  </p>
+
+                  <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={backupIncludeSecrets}
+                      onChange={(e) => setBackupIncludeSecrets(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600"
+                    />
+                    <span>导出时包含 API Key 与 WebDAV 密码（个人换机迁移建议勾选）</span>
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() => void handleExportBackup()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {backupBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>导出完整备份 (JSON)</span>
+                    </button>
+
+                    <div className="flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setRestoreMode('merge')}
+                        className={`rounded-lg px-2 py-1 font-medium ${
+                          restoreMode === 'merge'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        合并恢复
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRestoreMode('overwrite')}
+                        className={`rounded-lg px-2 py-1 font-medium ${
+                          restoreMode === 'overwrite'
+                            ? 'bg-amber-600 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        覆盖恢复
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() => backupFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>从备份恢复</span>
+                    </button>
+
+                    <input
+                      ref={backupFileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          void handleImportBackupFile(file);
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+
+                  {backupMsg && (
+                    <div
+                      className={`rounded-xl p-2.5 text-[11px] ${
+                        backupMsg.ok
+                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                          : 'bg-rose-50 text-rose-700 border border-rose-200'
+                      }`}
+                    >
+                      {backupMsg.text}
+                    </div>
+                  )}
                 </section>
               </div>
             )}

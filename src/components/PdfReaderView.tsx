@@ -16,6 +16,7 @@ import {
   Eraser,
   Eye,
   Feather,
+  GripHorizontal,
   Hand,
   HelpCircle,
   Highlighter,
@@ -433,18 +434,56 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     model: string;
   } | null>(null);
   const screenshotTransAbortRef = useRef<AbortController | null>(null);
-  // Quick preferences bubble + Resizable floating selection popover state
+  // Quick preferences bubble + Resizable & Draggable floating selection popover state
   const [quickPrefsOpen, setQuickPrefsOpen] = useState(false);
   const [selPopoverSize, setSelPopoverSize] = useState<{ width: number; bodyMaxHeight: number }>({
     width: 360,
     bodyMaxHeight: 208,
   });
+  const [selPopoverPos, setSelPopoverPos] = useState<{ left: number; top: number } | null>(null);
+  const selMoveDragRef = useRef<{
+    startX: number;
+    startY: number;
+    startLeft: number;
+    startTop: number;
+  } | null>(null);
   const selResizeDragRef = useRef<{
     startX: number;
     startY: number;
     startWidth: number;
     startBodyH: number;
   } | null>(null);
+
+  // Draggable offset for Screenshot Translation modal
+  const [screenshotTransOffset, setScreenshotTransOffset] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const screenshotTransDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const translationFontSize = Math.max(
+    11,
+    Math.min(24, Math.round(settings.translator.resultFontSize ?? 13)),
+  );
+  const adjustTranslationFontSize = useCallback(
+    (delta: number) => {
+      const nextSize = Math.max(11, Math.min(24, translationFontSize + delta));
+      if (nextSize === translationFontSize) return;
+      onUpdateSettings({
+        ...settings,
+        translator: {
+          ...settings.translator,
+          resultFontSize: nextSize,
+        },
+      });
+    },
+    [onUpdateSettings, settings, translationFontSize],
+  );
 
   const verifiedVlModels = useMemo(() => getVerifiedVisionModels(settings.ai), [settings.ai]);
 
@@ -998,6 +1037,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         showToast(`第 ${pageNumber} 页截图已发送至右侧「翻译」栏`);
         return;
       }
+      setScreenshotTransOffset({ x: 0, y: 0 });
 
       const vlList = getVerifiedVisionModels(settings.ai);
       const firstVl = vlList[0];
@@ -1280,6 +1320,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       setSelection(payload);
       if (isSameText) return;
 
+      setSelPopoverPos(null);
       setWordTransText('');
       setWordTransError(null);
       void runSelectionTranslate(payload, false);
@@ -1297,6 +1338,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     transAbortRef.current?.abort();
     lastSelectionKeyRef.current = '';
     setSelection(null);
+    setSelPopoverPos(null);
     setWordTransText('');
     setWordTransError(null);
     setWordTranslating(false);
@@ -2710,27 +2752,81 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         </div>
       )}
 
-      {/* Resizable Floating Selection Popover (默认静置 1 秒调用翻译插件 + 可拖动右下角调节大小 + 一键停靠右侧翻译栏) */}
+      {/* Resizable & Draggable Floating Selection Popover */}
       {selection && (() => {
         const clampedWidth = Math.max(260, Math.min(window.innerWidth - 20, selPopoverSize.width));
-        const halfW = clampedWidth / 2;
         const belowTop = (selection.anchorBottom ?? selection.anchorY + 24) + 14;
-        const estimatedHeight = selPopoverSize.bodyMaxHeight + 115;
+        const estimatedHeight = selPopoverSize.bodyMaxHeight + 135;
         const canPlaceBelow = belowTop + estimatedHeight < window.innerHeight;
-        const popoverTop = canPlaceBelow
+        const defaultTop = canPlaceBelow
           ? Math.max(64, belowTop)
           : Math.max(64, Math.min(window.innerHeight - estimatedHeight - 12, selection.anchorY - 120));
+        const defaultLeft = Math.max(
+          10,
+          Math.min(window.innerWidth - clampedWidth - 10, Math.round(selection.anchorX - clampedWidth / 2)),
+        );
+        const popoverLeft = selPopoverPos
+          ? Math.max(8, Math.min(window.innerWidth - clampedWidth - 8, selPopoverPos.left))
+          : defaultLeft;
+        const popoverTop = selPopoverPos
+          ? Math.max(8, Math.min(window.innerHeight - 90, selPopoverPos.top))
+          : defaultTop;
+
         return (
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="fixed z-40 -translate-x-1/2 rounded-2xl border border-slate-200 bg-white p-2.5 shadow-2xl"
+          className="fixed z-40 rounded-2xl border border-slate-200 bg-white p-2.5 pt-1.5 shadow-2xl"
           style={{
             width: `${clampedWidth}px`,
             maxWidth: '94vw',
-            left: `${Math.max(halfW + 10, Math.min(window.innerWidth - halfW - 10, selection.anchorX))}px`,
+            left: `${popoverLeft}px`,
             top: `${popoverTop}px`,
           }}
         >
+          {/* Top Drag Handle Bar (Touch / Stylus / Mouse friendly) */}
+          <div
+            title="按住拖动弹窗位置"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              selMoveDragRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                startLeft: popoverLeft,
+                startTop: popoverTop,
+              };
+            }}
+            onPointerMove={(e) => {
+              const drag = selMoveDragRef.current;
+              if (!drag) return;
+              e.stopPropagation();
+              const nextLeft = Math.max(
+                8,
+                Math.min(window.innerWidth - clampedWidth - 8, Math.round(drag.startLeft + (e.clientX - drag.startX))),
+              );
+              const nextTop = Math.max(
+                8,
+                Math.min(window.innerHeight - 90, Math.round(drag.startTop + (e.clientY - drag.startY))),
+              );
+              setSelPopoverPos({ left: nextLeft, top: nextTop });
+            }}
+            onPointerUp={(e) => {
+              selMoveDragRef.current = null;
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+            }}
+            onPointerCancel={() => {
+              selMoveDragRef.current = null;
+            }}
+            style={{ touchAction: 'none' }}
+            className="mb-1.5 -mx-1 flex cursor-grab active:cursor-grabbing items-center justify-center rounded-lg py-0.5 text-slate-300 hover:bg-slate-100/80 hover:text-slate-500 select-none"
+          >
+            <GripHorizontal className="h-3.5 w-4" />
+          </div>
           <div className="flex items-center justify-between gap-1.5 flex-wrap">
             <div className="flex items-center gap-1">
               {ZOTERO_COLORS.map((c) => (
@@ -2855,12 +2951,47 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
               className="mt-2.5 overflow-y-auto thin-scroll rounded-xl bg-slate-50 p-2.5 text-xs leading-relaxed text-slate-800 border border-slate-200/80"
               style={{ maxHeight: `${selPopoverSize.bodyMaxHeight}px` }}
             >
-              <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
-                <span>引擎：{wordTransEngineLabel}</span>
-                {wordTranslating && <Loader2 className="h-3 w-3 animate-spin text-sky-600" />}
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="truncate">引擎：{wordTransEngineLabel}</span>
+                  {wordTranslating && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-600" />}
+                </div>
+                <div
+                  className="inline-flex shrink-0 items-center rounded-md border border-slate-200 bg-white px-0.5 py-0.5 text-[10px] text-slate-600"
+                  title="调整译文字号（侧边栏与弹窗同步）"
+                >
+                  <button
+                    type="button"
+                    disabled={translationFontSize <= 11}
+                    onClick={() => adjustTranslationFontSize(-1)}
+                    className="rounded px-1 font-semibold hover:bg-slate-100 disabled:opacity-35"
+                    title="缩小译文字号"
+                  >
+                    A-
+                  </button>
+                  <span className="px-1 font-mono text-[10px] text-slate-400">
+                    {translationFontSize}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={translationFontSize >= 24}
+                    onClick={() => adjustTranslationFontSize(1)}
+                    className="rounded px-1 font-semibold hover:bg-slate-100 disabled:opacity-35"
+                    title="放大译文字号"
+                  >
+                    A+
+                  </button>
+                </div>
               </div>
               {wordTransError && <p className="text-rose-600">{wordTransError}</p>}
-              {wordTransText && <div className="select-text whitespace-pre-wrap">{wordTransText}</div>}
+              {wordTransText && (
+                <div
+                  className="select-text whitespace-pre-wrap"
+                  style={{ fontSize: `${translationFontSize}px`, lineHeight: 1.65 }}
+                >
+                  {wordTransText}
+                </div>
+              )}
               {wordTransText && !wordTranslating && (
                 <div className="mt-2 flex justify-end gap-2 border-t border-slate-200 pt-1.5 pr-4">
                   <button
@@ -3098,21 +3229,64 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         </div>
       )}
 
-      {/* Screenshot Translation Modal (Supports Instant Box-Text Plugin Translate + Vision AI OCR Translate) */}
+      {/* Screenshot Translation Modal (Draggable header + Shared translation font size) */}
       {screenshotTrans && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 backdrop-blur-sm"
           onClick={() => {
             screenshotTransAbortRef.current?.abort();
             setScreenshotTrans(null);
+            setScreenshotTransOffset({ x: 0, y: 0 });
           }}
         >
           <div
             className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-3xl bg-white shadow-2xl"
+            style={{
+              transform: `translate3d(${screenshotTransOffset.x}px, ${screenshotTransOffset.y}px, 0)`,
+            }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+            <div
+              title="按住标题栏可拖动弹窗位置"
+              onPointerDown={(e) => {
+                if ((e.target as HTMLElement).closest('button')) return;
+                e.stopPropagation();
+                e.preventDefault();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                screenshotTransDragRef.current = {
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: screenshotTransOffset.x,
+                  origY: screenshotTransOffset.y,
+                };
+              }}
+              onPointerMove={(e) => {
+                const drag = screenshotTransDragRef.current;
+                if (!drag) return;
+                e.stopPropagation();
+                const maxX = Math.max(80, Math.round(window.innerWidth * 0.42));
+                const maxY = Math.max(80, Math.round(window.innerHeight * 0.38));
+                setScreenshotTransOffset({
+                  x: Math.max(-maxX, Math.min(maxX, Math.round(drag.origX + (e.clientX - drag.startX)))),
+                  y: Math.max(-maxY, Math.min(maxY, Math.round(drag.origY + (e.clientY - drag.startY)))),
+                });
+              }}
+              onPointerUp={(e) => {
+                screenshotTransDragRef.current = null;
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+              }}
+              onPointerCancel={() => {
+                screenshotTransDragRef.current = null;
+              }}
+              style={{ touchAction: 'none' }}
+              className="flex cursor-grab active:cursor-grabbing items-center justify-between border-b border-slate-200 px-4 py-3 select-none"
+            >
               <div className="flex items-center gap-2">
+                <GripHorizontal className="h-4 w-4 text-slate-300" />
                 <Languages className="h-4 w-4 text-sky-600" />
                 <h3 className="text-sm font-bold text-slate-900">
                   截图翻译（第 {screenshotTrans.pageNumber} 页）
@@ -3122,6 +3296,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                 onClick={() => {
                   screenshotTransAbortRef.current?.abort();
                   setScreenshotTrans(null);
+                  setScreenshotTransOffset({ x: 0, y: 0 });
                 }}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
               >
@@ -3223,20 +3398,53 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
 
               {/* Translation Result Box */}
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed text-slate-800 min-h-[96px]">
-                <div className="mb-1.5 flex items-center justify-between text-[10px] text-slate-400">
-                  <span>引擎：{screenshotTrans.engineLabel}</span>
-                  {screenshotTrans.loading && (
-                    <span className="flex items-center gap-1 text-sky-600">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>翻译中...</span>
+                <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="truncate">引擎：{screenshotTrans.engineLabel}</span>
+                    {screenshotTrans.loading && (
+                      <span className="flex shrink-0 items-center gap-1 text-sky-600">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span>翻译中...</span>
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="inline-flex shrink-0 items-center rounded-md border border-slate-200 bg-white px-0.5 py-0.5 text-[10px] text-slate-600"
+                    title="调整译文字号（侧边栏与弹窗同步）"
+                  >
+                    <button
+                      type="button"
+                      disabled={translationFontSize <= 11}
+                      onClick={() => adjustTranslationFontSize(-1)}
+                      className="rounded px-1 font-semibold hover:bg-slate-100 disabled:opacity-35"
+                      title="缩小译文字号"
+                    >
+                      A-
+                    </button>
+                    <span className="px-1 font-mono text-[10px] text-slate-400">
+                      {translationFontSize}
                     </span>
-                  )}
+                    <button
+                      type="button"
+                      disabled={translationFontSize >= 24}
+                      onClick={() => adjustTranslationFontSize(1)}
+                      className="rounded px-1 font-semibold hover:bg-slate-100 disabled:opacity-35"
+                      title="放大译文字号"
+                    >
+                      A+
+                    </button>
+                  </div>
                 </div>
                 {screenshotTrans.error && (
                   <p className="whitespace-pre-wrap text-rose-600">{screenshotTrans.error}</p>
                 )}
                 {screenshotTrans.result && (
-                  <div className="select-text whitespace-pre-wrap">{screenshotTrans.result}</div>
+                  <div
+                    className="select-text whitespace-pre-wrap"
+                    style={{ fontSize: `${translationFontSize}px`, lineHeight: 1.65 }}
+                  >
+                    {screenshotTrans.result}
+                  </div>
                 )}
               </div>
             </div>

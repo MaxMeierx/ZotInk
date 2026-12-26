@@ -29,6 +29,8 @@ export interface TranslatorSettings {
   autoTranslateOnSelect: boolean;
   /** Idle delay (ms) after selecting text before triggering translation & floating popup */
   selectionTranslateDelayMs: number;
+  /** Shared font size (px) for translated output text in both sidebar and floating popups */
+  resultFontSize: number;
   targetLang: string;
   niutransKey: string;
   deeplKey: string;
@@ -160,12 +162,17 @@ export interface JournalBadge {
   kind: 'if' | 'cas' | 'jcr' | 'ccf' | 'index';
 }
 
+export type ReadingStatus = 'unread' | 'reading' | 'read';
+
 export interface ReadingProgress {
   attachmentKey: string;
   paperKey: string;
-  currentPage: number; // 1-based
-  totalPages: number;
+  currentPage: number; // 1-based (0 if only status known)
+  totalPages: number; // 0 if unknown (e.g. inferred from Zotero annotations before opening PDF)
   percent: number; // 0..100
+  status?: ReadingStatus;
+  source?: 'local' | 'zotero_extra' | 'annotations' | 'manual_status';
+  annotationCount?: number;
   updatedAt: number;
 }
 
@@ -258,10 +265,23 @@ export interface PaperAnnotation {
   updatedAt: number;
 }
 
+export interface NoteContinuationRef {
+  key: string;
+  version: number;
+}
+
 export interface PaperNote {
   id: string;
   zoteroKey?: string;
   zoteroVersion?: number;
+  /** Continuation Zotero child note keys when a long note auto-splits beyond Zotero's 250KB single-note cap */
+  continuationKeys?: NoteContinuationRef[];
+  /** Shared group ID for reassembling multi-part Zotero child notes */
+  splitGroupId?: string;
+  /** Optional linked Zotero `.md` file attachment key for in-place update & rename */
+  attachmentKey?: string;
+  attachmentVersion?: number;
+  attachmentFilename?: string;
   parentItemKey: string;
   title: string;
   markdown: string;
@@ -270,6 +290,36 @@ export interface PaperNote {
   authorType: 'user' | 'ai';
   syncStatus: SyncStatus;
   updatedAt: number;
+}
+
+export interface NoteSyncConflict {
+  note: PaperNote;
+  remoteKey: string;
+  remoteVersion: number;
+  remoteHtml: string;
+  remoteMarkdown: string;
+  remoteTitle: string;
+  remoteDateModified?: string;
+}
+
+export interface ZotInkBackupPayload {
+  schemaVersion: 1;
+  exportedAt: string;
+  appVersion: string;
+  includesSecrets: boolean;
+  settings: AppSettings;
+  notes: PaperNote[];
+  annotations: PaperAnnotation[];
+  readingProgress: ReadingProgress[];
+  chatSessions: Array<{
+    historyKey: string;
+    activeSessionId: string;
+    sessions: ChatSession[];
+    updatedAt: number;
+  }>;
+  customFigures: PdfFigureItem[];
+  localItems: ZoteroItem[];
+  journalRanks: JournalRankInfo[];
 }
 
 export type ReadingScope = 'auto' | 'selection' | 'page' | 'full';
@@ -379,7 +429,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     userId: '',
     username: '',
     syncMode: 'manual',
-    syncReadingProgressToExtra: false,
+    syncReadingProgressToExtra: true,
     lastLibraryVersion: 0,
   },
   webdav: {
@@ -396,6 +446,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     engine: 'bing',
     autoTranslateOnSelect: true,
     selectionTranslateDelayMs: 1000,
+    resultFontSize: 13,
     targetLang: 'zh-CN',
     niutransKey: '',
     deeplKey: '',

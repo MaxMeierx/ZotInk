@@ -10,9 +10,11 @@ import {
   type PaperNote,
   type PdfFigureItem,
   type ReadingProgress,
+  type ZotInkBackupPayload,
   type ZoteroCollection,
   type ZoteroItem,
 } from '../types';
+import { APP_VERSION_NAME } from '../version';
 
 interface PdfBlobRecord {
   attachmentKey: string;
@@ -213,6 +215,12 @@ export async function loadSettings(): Promise<AppSettings> {
       ? Math.round(rawDelay)
       : DEFAULT_SETTINGS.translator.selectionTranslateDelayMs;
 
+  const rawTransFontSize = Number(saved.translator?.resultFontSize);
+  const safeTransFontSize =
+    Number.isFinite(rawTransFontSize) && rawTransFontSize >= 11 && rawTransFontSize <= 24
+      ? Math.round(rawTransFontSize)
+      : DEFAULT_SETTINGS.translator.resultFontSize;
+
   return {
     zotero: { ...DEFAULT_SETTINGS.zotero, ...saved.zotero },
     webdav: { ...DEFAULT_SETTINGS.webdav, ...saved.webdav },
@@ -221,6 +229,7 @@ export async function loadSettings(): Promise<AppSettings> {
       ...DEFAULT_SETTINGS.translator,
       ...saved.translator,
       selectionTranslateDelayMs: safeDelay,
+      resultFontSize: safeTransFontSize,
     },
     ai: mergedAi,
     reader: {
@@ -254,6 +263,11 @@ export async function putCollections(cols: ZoteroCollection[]): Promise<void> {
     await tx.store.put(col);
   }
   await tx.done;
+}
+
+export async function deleteCollectionLocal(key: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('collections', key);
 }
 
 export async function getAllItems(): Promise<ZoteroItem[]> {
@@ -318,6 +332,15 @@ export async function putAnnotation(annotation: PaperAnnotation): Promise<void> 
 export async function deleteAnnotationLocal(id: string): Promise<void> {
   const db = await getDb();
   await db.delete('annotations', id);
+}
+
+export async function getAllNotes(): Promise<PaperNote[]> {
+  const db = await getDb();
+  const list = await db.getAll('notes');
+  return list.map((n) => ({
+    ...n,
+    authorType: n.authorType === 'ai' ? 'ai' : 'user',
+  }));
 }
 
 export async function getNotesByParent(parentItemKey: string): Promise<PaperNote[]> {
@@ -488,6 +511,11 @@ export async function saveCachedTextAttachment(
   });
 }
 
+export async function deleteTextAttachmentCache(attachmentKey: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('textAttachments', attachmentKey);
+}
+
 // === Individual & Global Cache Management ===
 
 export async function deleteCachedPdf(attachmentKey: string): Promise<void> {
@@ -584,4 +612,175 @@ export async function clearZoteroCache(): Promise<void> {
     }
   }
   await tx.done;
+}
+
+// === Full Local Configuration & Data Backup / Restore ===
+
+function stripSecretsFromSettings(settings: AppSettings): AppSettings {
+  const copy = structuredClone(settings);
+  copy.zotero.apiKey = '';
+  copy.webdav.password = '';
+  copy.easyscholar.secretKey = '';
+  copy.translator.niutransKey = '';
+  copy.translator.deeplKey = '';
+  copy.translator.caiyunToken = '';
+  copy.ai.apiKey = '';
+  copy.ai.providers = copy.ai.providers.map((p) => ({ ...p, apiKey: '' }));
+  return copy;
+}
+
+export async function exportLocalBackup(options?: {
+  includeSecrets?: boolean;
+}): Promise<ZotInkBackupPayload> {
+  const includeSecrets = options?.includeSecrets !== false;
+  const db = await getDb();
+  const [
+    rawSettings,
+    notes,
+    annotations,
+    readingProgress,
+    chatSessions,
+    customFigures,
+    allItems,
+    journalRanks,
+  ] = await Promise.all([
+    loadSettings(),
+    getAllNotes(),
+    db.getAll('annotations'),
+    db.getAll('readingProgress'),
+    db.getAll('chatSessions'),
+    db.getAll('customFigures'),
+    db.getAll('items'),
+    db.getAll('journalRanks'),
+  ]);
+
+  return {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    appVersion: APP_VERSION_NAME,
+    includesSecrets: includeSecrets,
+    settings: includeSecrets ? rawSettings : stripSecretsFromSettings(rawSettings),
+    notes,
+    annotations,
+    readingProgress,
+    chatSessions,
+    customFigures,
+    localItems: allItems.filter((it) => Boolean(it.isLocalOnly)),
+    journalRanks,
+  };
+}
+
+export interface BackupRestoreResult {
+  settingsRestored: boolean;
+  notes: number;
+  annotations: number;
+  readingProgress: number;
+  chatSessions: number;
+  customFigures: number;
+  localItems: number;
+  journalRanks: number;
+}
+
+export async function importLocalBackup(
+  payload: unknown,
+  mode: 'merge' | 'overwrite' = 'merge',
+): Promise<BackupRestoreResult> {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('备份文件格式无效：不是合法的 JSON 对象');
+  }
+  const data = payload as Partial<ZotInkBackupPayload>;
+  if (data.schemaVersion !== 1) {
+    throw new Error('不支持的备份文件版本（仅支持 schemaVersion: 1）');
+  }
+
+  const db = await getDb();
+  let settingsRestored = false;
+
+  if (data.settings && typeof data.settings === 'object') {
+    if (mode === 'merge' && data.includesSecrets === false) {
+      // Preserve existing local secrets when importing a sanitized backup in merge mode
+      const cur = await loadSettings();
+      const next = structuredClone(data.settings);
+      if (!next.zotero.apiKey) next.zotero.apiKey = cur.zotero.apiKey;
+      if (!next.webdav.password) next.webdav.password = cur.webdav.password;
+      if (!next.easyscholar.secretKey) next.easyscholar.secretKey = cur.easyscholar.secretKey;
+      if (!next.translator.niutransKey) next.translator.niutransKey = cur.translator.niutransKey;
+      if (!next.translator.deeplKey) next.translator.deeplKey = cur.translator.deeplKey;
+      if (!next.translator.caiyunToken) next.translator.caiyunToken = cur.translator.caiyunToken;
+      if (!next.ai.apiKey) next.ai.apiKey = cur.ai.apiKey;
+      const curProvKeys = new Map(cur.ai.providers.map((p) => [p.id, p.apiKey]));
+      next.ai.providers = (next.ai.providers || []).map((p) => ({
+        ...p,
+        apiKey: p.apiKey || curProvKeys.get(p.id) || '',
+      }));
+      await saveSettings(next);
+    } else {
+      await saveSettings(data.settings);
+    }
+    settingsRestored = true;
+  }
+
+  const tx = db.transaction(
+    ['notes', 'annotations', 'readingProgress', 'chatSessions', 'customFigures', 'items', 'journalRanks'],
+    'readwrite',
+  );
+
+  if (mode === 'overwrite') {
+    await Promise.all([
+      tx.objectStore('notes').clear(),
+      tx.objectStore('annotations').clear(),
+      tx.objectStore('readingProgress').clear(),
+      tx.objectStore('chatSessions').clear(),
+      tx.objectStore('customFigures').clear(),
+      tx.objectStore('journalRanks').clear(),
+    ]);
+  }
+
+  const notesArr = Array.isArray(data.notes) ? data.notes : [];
+  for (const n of notesArr) {
+    if (n && n.id && n.parentItemKey) await tx.objectStore('notes').put(n);
+  }
+
+  const annsArr = Array.isArray(data.annotations) ? data.annotations : [];
+  for (const a of annsArr) {
+    if (a && a.id && a.attachmentKey) await tx.objectStore('annotations').put(a);
+  }
+
+  const progArr = Array.isArray(data.readingProgress) ? data.readingProgress : [];
+  for (const p of progArr) {
+    if (p && p.attachmentKey) await tx.objectStore('readingProgress').put(p);
+  }
+
+  const chatsArr = Array.isArray(data.chatSessions) ? data.chatSessions : [];
+  for (const c of chatsArr) {
+    if (c && c.historyKey && Array.isArray(c.sessions)) await tx.objectStore('chatSessions').put(c);
+  }
+
+  const figsArr = Array.isArray(data.customFigures) ? data.customFigures : [];
+  for (const f of figsArr) {
+    if (f && f.id) await tx.objectStore('customFigures').put(f);
+  }
+
+  const localItemsArr = Array.isArray(data.localItems) ? data.localItems : [];
+  for (const it of localItemsArr) {
+    if (it && it.key) await tx.objectStore('items').put(it);
+  }
+
+  const ranksArr = Array.isArray(data.journalRanks) ? data.journalRanks : [];
+  for (const r of ranksArr) {
+    if (r && r.publicationName) await tx.objectStore('journalRanks').put(r);
+  }
+
+  await tx.done;
+
+  return {
+    settingsRestored,
+    notes: notesArr.length,
+    annotations: annsArr.length,
+    readingProgress: progArr.length,
+    chatSessions: chatsArr.length,
+    customFigures: figsArr.length,
+    localItems: localItemsArr.length,
+    journalRanks: ranksArr.length,
+  };
 }

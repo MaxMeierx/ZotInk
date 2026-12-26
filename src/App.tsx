@@ -8,6 +8,7 @@ import {
   type PaperNote,
   type PdfFigureItem,
   type ReadingProgress,
+  type ReadingStatus,
   type UiThemeMode,
   type ZoteroCollection,
   type ZoteroItem,
@@ -18,7 +19,6 @@ import {
   getAllCollections,
   getAllItems,
   getAllJournalRanks,
-  getAllReadingProgress,
   getCachedPdf,
   getCachedTextAttachment,
   getNotesByParent,
@@ -32,12 +32,17 @@ import {
   saveSettings,
 } from './services/db';
 import {
+  deleteMarkdownAttachmentInZotero,
+  deleteNoteFromZotero,
   downloadPdfFromZoteroStorage,
   downloadTextAttachmentFromZoteroStorage,
   enrichItemFromRawData,
+  reconcileReadingProgressFromZotero,
   syncReadingProgressToZoteroExtra,
   syncZoteroLibrary,
+  updateItemMetadataInZotero,
   updateItemTitleTranslationInZotero,
+  updateMarkdownAttachmentInZotero,
 } from './services/zotero';
 import {
   downloadPdfFromWebDav,
@@ -136,8 +141,13 @@ export function App() {
   const [splitPickerOpen, setSplitPickerOpen] = useState(false);
   const [loadingSplitKey, setLoadingSplitKey] = useState<string | null>(null);
 
-  // Markdown Attachment Viewer Modal
-  const [mdViewer, setMdViewer] = useState<{ title: string; content: string } | null>(null);
+  // Markdown Attachment Viewer & In-Place Editor Modal
+  const [mdViewer, setMdViewer] = useState<{
+    paper: ZoteroItem;
+    attachment: ZoteroItem;
+    title: string;
+    content: string;
+  } | null>(null);
 
   const [pendingQuote, setPendingQuote] = useState<{
     text: string;
@@ -172,18 +182,20 @@ export function App() {
   }, [settings.reader.uiTheme, settings.reader.uiAccent]);
 
   const reloadLocalLibrary = useCallback(async () => {
-    const [s, cols, its, cached, progs, ranks] = await Promise.all([
+    const [s, cols, its, cached, ranks] = await Promise.all([
       loadSettings(),
       getAllCollections(),
       getAllItems(),
       listCachedPdfKeys(),
-      getAllReadingProgress(),
       getAllJournalRanks(),
     ]);
+    const enrichedItems = its.map(enrichItemFromRawData);
+    const progs = await reconcileReadingProgressFromZotero(enrichedItems);
+
     setSettings(s);
     setSettingsLoaded(true);
     setCollections(cols);
-    setItems(its.map(enrichItemFromRawData));
+    setItems(enrichedItems);
     setCachedPdfKeys(cached);
 
     const pMap = new Map<string, ReadingProgress>();
@@ -448,13 +460,18 @@ export function App() {
   }, [settingsOpen, splitPickerOpen, mdViewer, secondaryPdf, session]);
 
   const handleOpenMarkdownAttachment = useCallback(
-    async (_paper: ZoteroItem, attachment: ZoteroItem) => {
+    async (paper: ZoteroItem, attachment: ZoteroItem) => {
       setErrorBanner(null);
       setOpeningAttachmentKey(attachment.key);
       try {
         const cached = await getCachedTextAttachment(attachment.key);
         if (cached) {
-          setMdViewer({ title: cached.filename, content: cached.content });
+          setMdViewer({
+            paper,
+            attachment,
+            title: attachment.filename || cached.filename || attachment.title || 'note.md',
+            content: cached.content,
+          });
           return;
         }
 
@@ -469,7 +486,7 @@ export function App() {
         }
 
         await saveCachedTextAttachment(attachment.key, filename, content);
-        setMdViewer({ title: filename, content });
+        setMdViewer({ paper, attachment, title: filename, content });
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : '打开 Markdown 附件失败');
       } finally {
@@ -511,6 +528,54 @@ export function App() {
     [settings, reloadLocalLibrary],
   );
 
+  const handleUpdatePaperMetadata = useCallback(
+    async (
+      paper: ZoteroItem,
+      patch: { tags?: string[]; collections?: string[]; readingStatus?: ReadingStatus },
+    ) => {
+      const updated = await updateItemMetadataInZotero(settings, paper, patch);
+      setItems((prev) => prev.map((it) => (it.key === updated.key ? updated : it)));
+
+      if (patch.readingStatus) {
+        const pdfAttKey =
+          paper.pdfAttachmentKey ||
+          (paper.isLocalOnly ? paper.key : items.find((it) => it.itemType === 'attachment' && it.parentItem === paper.key && (it.contentType === 'application/pdf' || it.filename?.toLowerCase().endsWith('.pdf')))?.key);
+        if (pdfAttKey) {
+          const existing = progressMap.get(pdfAttKey);
+          const nextProg: ReadingProgress = {
+            attachmentKey: pdfAttKey,
+            paperKey: paper.key,
+            currentPage:
+              patch.readingStatus === 'unread'
+                ? 0
+                : existing?.currentPage || 0,
+            totalPages:
+              patch.readingStatus === 'unread'
+                ? 0
+                : existing?.totalPages || 0,
+            percent:
+              patch.readingStatus === 'read'
+                ? 100
+                : patch.readingStatus === 'unread'
+                  ? 0
+                  : existing?.percent || 0,
+            status: patch.readingStatus,
+            source: 'manual_status',
+            annotationCount: existing?.annotationCount,
+            updatedAt: Date.now(),
+          };
+          await saveReadingProgress(nextProg);
+          setProgressMap((prev) => {
+            const next = new Map(prev);
+            next.set(pdfAttKey, nextProg);
+            return next;
+          });
+        }
+      }
+    },
+    [settings, items, progressMap],
+  );
+
   const activePaper = useMemo(
     () => (session ? items.find((it) => it.key === session.paperKey) || null : null),
     [session, items],
@@ -524,7 +589,9 @@ export function App() {
       return;
     }
     getNotesByParent(activePaper.key).then((list) => {
-      const sorted = list.sort((a, b) => b.updatedAt - a.updatedAt);
+      const sorted = list
+        .filter((n) => n.syncStatus !== 'pending_delete')
+        .sort((a, b) => b.updatedAt - a.updatedAt);
       setPaperNotes(sorted);
       setActiveNoteId((prev) =>
         prev && sorted.some((n) => n.id === prev) ? prev : sorted[0]?.id || null,
@@ -567,15 +634,46 @@ export function App() {
   );
 
   const handleDeleteNote = useCallback(
-    async (note: PaperNote) => {
+    async (
+      note: PaperNote,
+      options?: { deleteRemote?: boolean; deleteLinkedAttachment?: boolean },
+    ): Promise<string | void> => {
+      const removeFromState = () => {
+        setPaperNotes((prev) => {
+          const next = prev.filter((x) => x.id !== note.id);
+          setActiveNoteId((cur) => (cur === note.id ? next[0]?.id || null : cur));
+          return next;
+        });
+      };
+
+      if (
+        options?.deleteRemote &&
+        (note.zoteroKey || (options.deleteLinkedAttachment && note.attachmentKey))
+      ) {
+        try {
+          await deleteNoteFromZotero(settings, note, {
+            deleteLinkedAttachment: options.deleteLinkedAttachment,
+          });
+          removeFromState();
+          if (options.deleteLinkedAttachment) {
+            await reloadLocalLibrary();
+          }
+          return options.deleteLinkedAttachment && note.attachmentKey
+            ? '已同时删除本地笔记、Zotero 子笔记及关联 .md 附件'
+            : '已同时删除本地及 Zotero 端笔记';
+        } catch {
+          // Offline or API error: queue as pending_delete so next sync deletes remotely
+          await putNote({ ...note, syncStatus: 'pending_delete', updatedAt: Date.now() });
+          removeFromState();
+          return '当前离线或同步受限：已从本地移除并加入 Zotero 待删队列，下次同步自动删除';
+        }
+      }
+
       await deleteNoteLocal(note.id);
-      setPaperNotes((prev) => {
-        const next = prev.filter((x) => x.id !== note.id);
-        setActiveNoteId((cur) => (cur === note.id ? next[0]?.id || null : cur));
-        return next;
-      });
+      removeFromState();
+      return '已删除该本地笔记';
     },
-    [],
+    [settings, reloadLocalLibrary],
   );
 
   const activePaperAttachments = useMemo(() => {
@@ -602,12 +700,18 @@ export function App() {
     (currentPage: number, totalPages: number) => {
       if (!session || !activePaper || totalPages <= 0) return;
       const percent = Math.min(100, Math.max(1, Math.round((currentPage / totalPages) * 100)));
+      const existingProg = progressMap.get(session.attachmentKey);
+      const preservedStatus: ReadingStatus =
+        existingProg?.status === 'read' || percent >= 98 ? 'read' : 'reading';
       const record: ReadingProgress = {
         attachmentKey: session.attachmentKey,
         paperKey: activePaper.key,
         currentPage,
         totalPages,
         percent,
+        status: preservedStatus,
+        source: 'local',
+        annotationCount: existingProg?.annotationCount,
         updatedAt: Date.now(),
       };
 
@@ -631,7 +735,7 @@ export function App() {
         }, 4000);
       }
     },
-    [session, activePaper, settings],
+    [session, activePaper, settings, progressMap],
   );
 
   const activeJournalRank = useMemo(() => {
@@ -663,6 +767,7 @@ export function App() {
           onDeleteCachedPdf={(k) => void handleDeleteCachedPdf(k)}
           onImportLocalPdf={(f) => void handleImportLocalPdf(f)}
           onUpdateTitleTranslation={handleUpdateTitleTranslation}
+          onUpdatePaperMetadata={handleUpdatePaperMetadata}
           onOpenSettings={(tab) => openSettingsModal(tab || 'zotero')}
         />
       ) : (
@@ -848,6 +953,7 @@ export function App() {
                 onSelectActiveNote={(id) => setActiveNoteId(id)}
                 onNotesChange={setPaperNotes}
                 onDeleteNote={handleDeleteNote}
+                onLibraryMutated={() => void reloadLocalLibrary()}
                 onAppendToActiveNote={handleAppendToActiveNote}
                 onSwitchAttachment={(att) => void handleOpenAttachment(activePaper, att)}
                 onOpenMarkdownAttachment={(att) => void handleOpenMarkdownAttachment(activePaper, att)}
@@ -880,6 +986,7 @@ export function App() {
                 }}
                 pdfDoc={pdfDoc}
                 settings={settings}
+                onUpdateSettings={(next) => void handleUpdateSettings(next)}
                 activeTab={drawerTab}
                 onTabChange={setDrawerTab}
                 pendingQuote={pendingQuote}
@@ -919,11 +1026,108 @@ export function App() {
         />
       )}
 
-      {/* Markdown Attachment Rendered Modal */}
+      {/* Markdown Attachment Viewer & In-Place Editor Modal */}
       {mdViewer && (
         <MarkdownViewerModal
           title={mdViewer.title}
           content={mdViewer.content}
+          canSaveRemote={Boolean(
+            settings.webdav.enabled && settings.webdav.url && !mdViewer.attachment.isLocalOnly,
+          )}
+          onSave={
+            !mdViewer.attachment.isLocalOnly
+              ? async (nextFilename, nextContent) => {
+                  const res = await updateMarkdownAttachmentInZotero(
+                    settings,
+                    {
+                      key: mdViewer.attachment.key,
+                      version: mdViewer.attachment.version,
+                      parentItem: mdViewer.paper.key,
+                    },
+                    nextFilename,
+                    nextContent,
+                  );
+                  setMdViewer((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          title: res.filename,
+                          content: nextContent,
+                          attachment: {
+                            ...prev.attachment,
+                            version: res.attachmentVersion,
+                            title: res.filename,
+                            filename: res.filename,
+                          },
+                        }
+                      : null,
+                  );
+                  await reloadLocalLibrary();
+                }
+              : undefined
+          }
+          onImportToNotes={
+            activePaper && activePaper.key === mdViewer.paper.key
+              ? async (filename, content) => {
+                  const cleanTitle = filename.replace(/\.md$/i, '').slice(0, 60);
+                  const existing = paperNotes.find(
+                    (n) => n.attachmentKey === mdViewer.attachment.key,
+                  );
+                  const noteObj: PaperNote = existing
+                    ? {
+                        ...existing,
+                        title: cleanTitle,
+                        markdown: content,
+                        attachmentFilename: filename,
+                        attachmentVersion: mdViewer.attachment.version,
+                        syncStatus: existing.zoteroKey ? 'pending_update' : 'pending_create',
+                        updatedAt: Date.now(),
+                      }
+                    : {
+                        id: `note_att_${mdViewer.attachment.key}`,
+                        parentItemKey: activePaper.key,
+                        title: cleanTitle,
+                        markdown: content,
+                        html: '',
+                        authorType: 'user',
+                        syncStatus: 'pending_create',
+                        attachmentKey: mdViewer.attachment.key,
+                        attachmentVersion: mdViewer.attachment.version,
+                        attachmentFilename: filename,
+                        updatedAt: Date.now(),
+                      };
+                  await putNote(noteObj);
+                  setPaperNotes((prev) => {
+                    const exists = prev.some((x) => x.id === noteObj.id);
+                    return exists
+                      ? prev.map((x) => (x.id === noteObj.id ? noteObj : x))
+                      : [noteObj, ...prev];
+                  });
+                  setActiveNoteId(noteObj.id);
+                  setDrawerTab('notes');
+                  setRightPanelOpen(true);
+                }
+              : undefined
+          }
+          onDelete={
+            !mdViewer.attachment.isLocalOnly
+              ? async () => {
+                  await deleteMarkdownAttachmentInZotero(
+                    settings,
+                    mdViewer.attachment.key,
+                    mdViewer.attachment.version,
+                  );
+                  await reloadLocalLibrary();
+                }
+              : undefined
+          }
+          onJumpToPage={
+            session
+              ? (pageNumber) => {
+                  setJumpToPageRequest({ pageNumber, nonce: Date.now() });
+                }
+              : undefined
+          }
           onClose={() => setMdViewer(null)}
         />
       )}

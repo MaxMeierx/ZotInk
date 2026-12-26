@@ -251,3 +251,30 @@ export async function uploadAttachmentToWebDav(
 
   return { md5, mtime };
 }
+
+/**
+ * Deletes `<attachmentKey>.zip` and `<attachmentKey>.prop` from Zotero WebDAV (ignores 404).
+ */
+export async function deleteAttachmentFromWebDav(
+  webdav: WebDavSettings,
+  attachmentKey: string,
+): Promise<void> {
+  const base = normalizeZoteroWebDavBase(webdav.url);
+  if (!base || !webdav.enabled) return;
+  const authHeaders = buildAuthHeader(webdav);
+
+  for (const suffix of ['.zip', '.prop']) {
+    try {
+      const res = await smartFetch(`${base}/${attachmentKey}${suffix}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        useProxy: true,
+      });
+      if (!res.ok && res.status !== 404 && res.status !== 204) {
+        console.warn(`WebDAV DELETE ${attachmentKey}${suffix} returned HTTP ${res.status}`);
+      }
+    } catch {
+      // Best-effort WebDAV cleanup; Zotero metadata deletion is authoritative
+    }
+  }
+}

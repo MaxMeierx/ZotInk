@@ -15,6 +15,7 @@ import {
   selectedTextRects,
 } from '../utils/pdfTextSelection';
 import { mergeLineRects } from '../utils/rectMerge';
+import { compressCanvasScreenshot } from '../utils/imageCompress';
 
 export interface SelectionPayload {
   text: string;
@@ -873,14 +874,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             const sy = Math.max(0, Math.floor(minVy * scaleY));
             const sw = Math.max(10, Math.floor((maxVx - minVx) * scaleX));
             const sh = Math.max(10, Math.floor((maxVy - minVy) * scaleY));
-            const cropCanvas = document.createElement('canvas');
-            cropCanvas.width = sw;
-            cropCanvas.height = sh;
-            const cctx = cropCanvas.getContext('2d');
-            if (cctx) {
-              cctx.drawImage(pdfCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
-              croppedImageUrl = cropCanvas.toDataURL('image/jpeg', 0.88);
-            }
+            croppedImageUrl = compressCanvasScreenshot(pdfCanvas, sx, sy, sw, sh, 1280, 0.82);
           } catch {
             // ignore crop errors
           }

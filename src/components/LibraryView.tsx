@@ -20,6 +20,7 @@ import {
   Menu,
   Moon,
   Paperclip,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -35,12 +36,18 @@ import {
   type JournalBadge,
   type JournalRankInfo,
   type ReadingProgress,
+  type ReadingStatus,
   type UiThemeMode,
   type ZoteroCollection,
   type ZoteroItem,
 } from '../types';
 import { translateWithPlugin } from '../services/translator';
-import { extractJournalBadges, formatDisplayTag } from '../services/zotero';
+import {
+  extractJournalBadges,
+  extractReadingStatusFromTags,
+  formatDisplayTag,
+  parseReadingProgressFromExtra,
+} from '../services/zotero';
 import { EASYSCHOLAR_FIELD_LABELS, normalizePublicationName } from '../services/easyscholar';
 import { APP_VERSION_NAME } from '../version';
 import type { SettingsTab } from './SettingsModal';
@@ -66,6 +73,10 @@ interface LibraryViewProps {
   onDeleteCachedPdf: (attachmentKey: string) => void;
   onImportLocalPdf: (file: File) => void;
   onUpdateTitleTranslation: (paper: ZoteroItem, translatedTitle: string) => Promise<void>;
+  onUpdatePaperMetadata: (
+    paper: ZoteroItem,
+    patch: { tags?: string[]; collections?: string[]; readingStatus?: ReadingStatus },
+  ) => Promise<void>;
   onOpenSettings: (initialTab?: SettingsTab) => void;
 }
 
@@ -191,12 +202,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onDeleteCachedPdf,
   onImportLocalPdf,
   onUpdateTitleTranslation,
+  onUpdatePaperMetadata,
   onOpenSettings,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [selectedCollection, setSelectedCollection] = useState<string>('ALL');
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [readingFilter, setReadingFilter] = useState<'all' | ReadingStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedCols, setExpandedCols] = useState<Set<string>>(() => new Set());
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -208,6 +221,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const [translatingTitleKey, setTranslatingTitleKey] = useState<string | null>(null);
   const [translatedAbstractMap, setTranslatedAbstractMap] = useState<Record<string, string>>({});
+  const [newTagDraft, setNewTagDraft] = useState('');
+  const [editingCollections, setEditingCollections] = useState(false);
+  const [savingMetaKey, setSavingMetaKey] = useState<string | null>(null);
+  const [metaToast, setMetaToast] = useState<string | null>(null);
   const [translatingAbstractKey, setTranslatingAbstractKey] = useState<string | null>(null);
 
   // Group all child attachments under parent paper
@@ -291,41 +308,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     );
   }, [papers]);
 
-  const filteredPapers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const activeColNode =
-      selectedCollection !== 'ALL' && selectedCollection !== 'LOCAL'
-        ? collectionNodeMap.get(selectedCollection)
-        : undefined;
-
-    return papers.filter((p) => {
-      if (selectedCollection === 'LOCAL' && !p.isLocalOnly) return false;
-      if (activeColNode) {
-        if (!p.collections.some((ck) => activeColNode.descendantKeys.has(ck))) return false;
-      }
-      if (selectedTag) {
-        const hasTag = p.tags.some((t) => formatDisplayTag(t) === selectedTag);
-        if (!hasTag) return false;
-      }
-      if (!q) return true;
-      const badges = journalBadgesByPaper.get(p.key)?.badges || [];
-      return (
-        p.title.toLowerCase().includes(q) ||
-        (p.titleTranslation || '').toLowerCase().includes(q) ||
-        p.publicationTitle.toLowerCase().includes(q) ||
-        formatAuthors(p).toLowerCase().includes(q) ||
-        p.tags.some((t) => formatDisplayTag(t).toLowerCase().includes(q)) ||
-        badges.some((b) => b.label.toLowerCase().includes(q)) ||
-        (p.extra || '').toLowerCase().includes(q)
-      );
-    });
-  }, [papers, selectedCollection, selectedTag, searchQuery, collectionNodeMap, journalBadgesByPaper]);
-
-  const selectedPaper = useMemo(
-    () => papers.find((p) => p.key === selectedPaperKey) || null,
-    [papers, selectedPaperKey],
-  );
-
   const getPaperAttachments = (paper: ZoteroItem): ZoteroItem[] => {
     if (paper.isLocalOnly || paper.itemType === 'attachment') return [paper];
     return attachmentsByParent.get(paper.key) || [];
@@ -342,6 +324,92 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
     return best;
   };
+
+  const resolvePaperReadingStatus = (
+    paper: ZoteroItem,
+    progress?: ReadingProgress,
+  ): ReadingStatus => {
+    if (progress?.status) return progress.status;
+    if (progress && progress.percent >= 98) return 'read';
+    if (
+      progress &&
+      (progress.totalPages > 0 || progress.currentPage > 0 || (progress.annotationCount ?? 0) > 0)
+    ) {
+      return 'reading';
+    }
+    const extraStatus = parseReadingProgressFromExtra(paper.extra).status;
+    if (extraStatus) return extraStatus;
+    const tagStatus = extractReadingStatusFromTags(paper.tags);
+    if (tagStatus) return tagStatus;
+    return 'unread';
+  };
+
+  const handleSaveMetadataPatch = async (
+    paper: ZoteroItem,
+    patch: { tags?: string[]; collections?: string[]; readingStatus?: ReadingStatus },
+    successText: string,
+  ) => {
+    setSavingMetaKey(paper.key);
+    setMetaToast(null);
+    try {
+      await onUpdatePaperMetadata(paper, patch);
+      setMetaToast(successText);
+      window.setTimeout(() => setMetaToast((cur) => (cur === successText ? null : cur)), 2400);
+    } catch (err) {
+      setMetaToast(err instanceof Error ? err.message : '回写 Zotero 失败');
+    } finally {
+      setSavingMetaKey(null);
+    }
+  };
+
+  const filteredPapers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const activeColNode =
+      selectedCollection !== 'ALL' && selectedCollection !== 'LOCAL'
+        ? collectionNodeMap.get(selectedCollection)
+        : undefined;
+
+    return papers.filter((p) => {
+      if (selectedCollection === 'LOCAL' && !p.isLocalOnly) return false;
+      if (activeColNode) {
+        if (!p.collections.some((ck) => activeColNode.descendantKeys.has(ck))) return false;
+      }
+      if (selectedTag) {
+        const hasTag = p.tags.some((t) => formatDisplayTag(t) === selectedTag);
+        if (!hasTag) return false;
+      }
+      if (readingFilter !== 'all') {
+        const st = resolvePaperReadingStatus(p, getBestPaperProgress(p));
+        if (st !== readingFilter) return false;
+      }
+      if (!q) return true;
+      const badges = journalBadgesByPaper.get(p.key)?.badges || [];
+      return (
+        p.title.toLowerCase().includes(q) ||
+        (p.titleTranslation || '').toLowerCase().includes(q) ||
+        p.publicationTitle.toLowerCase().includes(q) ||
+        formatAuthors(p).toLowerCase().includes(q) ||
+        p.tags.some((t) => formatDisplayTag(t).toLowerCase().includes(q)) ||
+        badges.some((b) => b.label.toLowerCase().includes(q)) ||
+        (p.extra || '').toLowerCase().includes(q)
+      );
+    });
+  }, [
+    papers,
+    selectedCollection,
+    selectedTag,
+    readingFilter,
+    searchQuery,
+    collectionNodeMap,
+    journalBadgesByPaper,
+    progressMap,
+    attachmentsByParent,
+  ]);
+
+  const selectedPaper = useMemo(
+    () => papers.find((p) => p.key === selectedPaperKey) || null,
+    [papers, selectedPaperKey],
+  );
 
   const toggleExpandCollection = (key: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -788,6 +856,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </span>
             )}
 
+            {/* Reading Status Quick Filter */}
+            <div className="flex items-center rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+              {(
+                [
+                  { id: 'all', label: '全部' },
+                  { id: 'unread', label: '未读' },
+                  { id: 'reading', label: '在读' },
+                  { id: 'read', label: '已读' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setReadingFilter(opt.id)}
+                  className={`rounded-lg px-2 py-0.5 font-medium transition ${
+                    readingFilter === opt.id
+                      ? 'bg-white text-blue-700 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
             <div className="ml-auto flex items-center gap-2">
               <button
                 onClick={handleToggleAllAttachments}
@@ -942,26 +1035,67 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                             {formatAuthors(paper)}
                           </p>
 
-                          {/* Prominent Reading Progress Indicator */}
-                          {primaryPdf && (
-                            progress && progress.totalPages > 0 ? (
-                              <div className="flex items-center gap-2 rounded-full bg-emerald-50/80 border border-emerald-200/70 px-2.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                                <div className="h-1.5 w-16 overflow-hidden rounded-full bg-emerald-200/70">
-                                  <div
-                                    className="h-full rounded-full bg-emerald-600 transition-all"
-                                    style={{ width: `${progress.percent}%` }}
-                                  />
+                          {/* Prominent Reading Progress Indicator (supports Zotero Extra, Read_Status & Annotations!) */}
+                          {(() => {
+                            const status = resolvePaperReadingStatus(paper, progress);
+                            if (progress && progress.totalPages > 0) {
+                              return (
+                                <div
+                                  className={`flex items-center gap-2 rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                                    status === 'read'
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                      : 'bg-blue-50/80 border-blue-200/70 text-blue-700'
+                                  }`}
+                                >
+                                  <div className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-200/80">
+                                    <div
+                                      className={`h-full rounded-full transition-all ${
+                                        status === 'read' ? 'bg-emerald-600' : 'bg-blue-600'
+                                      }`}
+                                      style={{ width: `${progress.percent}%` }}
+                                    />
+                                  </div>
+                                  <span className="font-mono">
+                                    {status === 'read' ? '已读' : '在读'} {progress.percent}% · {progress.currentPage}/{progress.totalPages}页
+                                  </span>
                                 </div>
-                                <span className="font-mono">
-                                  已读 {progress.percent}% · {progress.currentPage}/{progress.totalPages}页
+                              );
+                            }
+                            if (status === 'read') {
+                              return (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  已读
                                 </span>
-                              </div>
-                            ) : (
+                              );
+                            }
+                            if (
+                              progress &&
+                              progress.source === 'annotations' &&
+                              (progress.annotationCount ?? 0) > 0
+                            ) {
+                              return (
+                                <span
+                                  title="根据 Zotero 同步下来的 PDF 高亮/批注自动识别"
+                                  className="inline-flex items-center gap-1 rounded-full border border-amber-200/80 bg-amber-50 px-2.5 py-0.5 text-[10px] font-medium text-amber-800"
+                                >
+                                  在读 · 批注至第 {progress.currentPage} 页 ({progress.annotationCount}条)
+                                </span>
+                              );
+                            }
+                            if (status === 'reading') {
+                              return (
+                                <span className="rounded-full border border-blue-200/80 bg-blue-50 px-2.5 py-0.5 text-[10px] font-medium text-blue-700">
+                                  在读
+                                </span>
+                              );
+                            }
+                            return primaryPdf ? (
                               <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-400">
                                 未读
                               </span>
-                            )
-                          )}
+                            ) : null;
+                          })()}
                         </div>
 
                         {/* Clean Tags (NO `#` prefix displayed!) */}
@@ -1215,7 +1349,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                               </span>
                             ) : isMd ? (
                               <span className="shrink-0 text-[10px] font-semibold text-indigo-600">
-                                渲染查看
+                                查看 / 编辑
                               </span>
                             ) : (
                               <span className="shrink-0 text-[10px] text-slate-400">其他</span>
@@ -1237,24 +1371,78 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 )}
               </div>
 
-              {/* Reading Progress Card in Inspector */}
+              {/* Reading Progress & Quick Reading Status Write-Back Card */}
               {(() => {
                 const prog = getBestPaperProgress(selectedPaper);
-                if (!prog || prog.totalPages <= 0) return null;
+                const curStatus = resolvePaperReadingStatus(selectedPaper, prog);
+                const isSavingThis = savingMetaKey === selectedPaper.key;
                 return (
-                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/60 p-3">
-                    <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-800">
-                      <span>阅读进度</span>
-                      <span className="font-mono">
-                        {prog.percent}% · 第 {prog.currentPage} / {prog.totalPages} 页
-                      </span>
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-900">
+                      <span>阅读状态与进度</span>
+                      <div className="flex items-center gap-1 rounded-lg bg-white/80 p-0.5 border border-emerald-200/70">
+                        {(
+                          [
+                            { id: 'unread', label: '未读' },
+                            { id: 'reading', label: '在读' },
+                            { id: 'read', label: '已读' },
+                          ] as const
+                        ).map((st) => (
+                          <button
+                            key={st.id}
+                            type="button"
+                            disabled={isSavingThis}
+                            onClick={() =>
+                              void handleSaveMetadataPatch(
+                                selectedPaper,
+                                { readingStatus: st.id },
+                                selectedPaper.isLocalOnly
+                                  ? `已标记为「${st.label}」`
+                                  : `已标记为「${st.label}」并回写 Zotero`,
+                              )
+                            }
+                            className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition ${
+                              curStatus === st.id
+                                ? st.id === 'read'
+                                  ? 'bg-emerald-600 text-white'
+                                  : st.id === 'reading'
+                                    ? 'bg-blue-600 text-white'
+                                    : 'bg-slate-600 text-white'
+                                : 'text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {st.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                    <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-emerald-200/70">
-                      <div
-                        className="h-full rounded-full bg-emerald-600 transition-all"
-                        style={{ width: `${prog.percent}%` }}
-                      />
-                    </div>
+
+                    {prog && prog.totalPages > 0 ? (
+                      <>
+                        <div className="flex items-center justify-between text-[10px] text-emerald-800">
+                          <span>
+                            {prog.source === 'zotero_extra' ? '来自 Zotero Extra 同步' : '本地阅读记录'}
+                          </span>
+                          <span className="font-mono">
+                            {prog.percent}% · 第 {prog.currentPage} / {prog.totalPages} 页
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-emerald-200/70">
+                          <div
+                            className="h-full rounded-full bg-emerald-600 transition-all"
+                            style={{ width: `${prog.percent}%` }}
+                          />
+                        </div>
+                      </>
+                    ) : prog && prog.source === 'annotations' && (prog.annotationCount ?? 0) > 0 ? (
+                      <p className="text-[11px] text-amber-800">
+                        已从 Zotero 同步 {prog.annotationCount} 条 PDF 批注（最远至第 {prog.currentPage} 页），打开 PDF 将自动定位至此页。
+                      </p>
+                    ) : null}
+
+                    {metaToast && (
+                      <p className="text-[11px] font-medium text-blue-700">{metaToast}</p>
+                    )}
                   </div>
                 );
               })()}
@@ -1354,39 +1542,163 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </a>
                   </div>
                 )}
-                {selectedPaper.collections.length > 0 && (
-                  <div className="flex justify-between gap-2">
-                    <span className="text-slate-400 shrink-0">所属分类</span>
-                    <div className="flex flex-col items-end gap-0.5 text-right text-slate-700">
-                      {selectedPaper.collections.map((ck) => (
-                        <span key={ck}>{pathLabelMap.get(ck) || ck}</span>
-                      ))}
+                {/* Collections (Editable & Synced Back to Zotero) */}
+                {!selectedPaper.isLocalOnly && (
+                  <div className="pt-1 border-t border-slate-200/70 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400 shrink-0">所属分类</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingCollections((v) => !v)}
+                        className="text-[10px] font-semibold text-blue-600 hover:underline"
+                      >
+                        {editingCollections ? '收起' : '编辑分类'}
+                      </button>
                     </div>
+                    {!editingCollections ? (
+                      selectedPaper.collections.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {selectedPaper.collections.map((ck) => (
+                            <span
+                              key={ck}
+                              className="rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] text-slate-700"
+                            >
+                              {pathLabelMap.get(ck) || ck}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">未归类</span>
+                      )
+                    ) : (
+                      <div className="max-h-40 overflow-y-auto thin-scroll rounded-xl border border-slate-200 bg-white p-2 space-y-1">
+                        {collections.length === 0 ? (
+                          <p className="text-[11px] text-slate-400">暂无 Zotero 分类目录</p>
+                        ) : (
+                          Array.from(pathLabelMap.entries())
+                            .sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))
+                            .map(([colKey, label]) => {
+                              const checked = selectedPaper.collections.includes(colKey);
+                              return (
+                                <label
+                                  key={colKey}
+                                  className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={savingMetaKey === selectedPaper.key}
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      const nextCols = e.target.checked
+                                        ? Array.from(new Set([...selectedPaper.collections, colKey]))
+                                        : selectedPaper.collections.filter((c) => c !== colKey);
+                                      void handleSaveMetadataPatch(
+                                        selectedPaper,
+                                        { collections: nextCols },
+                                        '分类目录已同步回 Zotero',
+                                      );
+                                    }}
+                                    className="rounded border-slate-300 text-blue-600"
+                                  />
+                                  <span className="truncate">{label}</span>
+                                </label>
+                              );
+                            })
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
-              {/* Clean Tags (NO `#`) */}
-              {selectedPaper.tags.length > 0 && (
-                <div>
-                  <div className="mb-1.5 text-[11px] font-semibold text-slate-500">标签</div>
+              {/* Editable Tags (Add / Remove & Sync Back to Zotero!) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    标签（点击删除或新增，自动回写 Zotero）
+                  </span>
+                </div>
+                {selectedPaper.tags.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {selectedPaper.tags.map((raw) => {
                       const clean = formatDisplayTag(raw);
                       if (!clean) return null;
                       return (
-                        <button
+                        <span
                           key={raw}
-                          onClick={() => setSelectedTag((cur) => (cur === clean ? null : clean))}
-                          className="rounded-lg bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 pl-2 pr-1 py-0.5 text-[11px] font-medium text-indigo-700"
                         >
-                          {clean}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTag((cur) => (cur === clean ? null : clean))}
+                            className="hover:underline"
+                          >
+                            {clean}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingMetaKey === selectedPaper.key}
+                            onClick={() => {
+                              const nextTags = selectedPaper.tags.filter((t) => t !== raw);
+                              void handleSaveMetadataPatch(
+                                selectedPaper,
+                                { tags: nextTags },
+                                `已移除标签「${clean}」`,
+                              );
+                            }}
+                            title={`移除标签 ${clean}`}
+                            className="rounded p-0.5 text-indigo-400 hover:bg-indigo-200/70 hover:text-indigo-800"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
                       );
                     })}
                   </div>
+                )}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newTagDraft}
+                    onChange={(e) => setNewTagDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newTagDraft.trim()) {
+                        const tag = newTagDraft.trim();
+                        setNewTagDraft('');
+                        if (!selectedPaper.tags.includes(tag)) {
+                          void handleSaveMetadataPatch(
+                            selectedPaper,
+                            { tags: [...selectedPaper.tags, tag] },
+                            `已添加标签「${tag}」`,
+                          );
+                        }
+                      }
+                    }}
+                    placeholder="输入新标签，回车添加..."
+                    className="flex-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newTagDraft.trim() || savingMetaKey === selectedPaper.key}
+                    onClick={() => {
+                      const tag = newTagDraft.trim();
+                      if (!tag) return;
+                      setNewTagDraft('');
+                      if (!selectedPaper.tags.includes(tag)) {
+                        void handleSaveMetadataPatch(
+                          selectedPaper,
+                          { tags: [...selectedPaper.tags, tag] },
+                          `已添加标签「${tag}」`,
+                        );
+                      }
+                    }}
+                    className="inline-flex items-center gap-0.5 rounded-xl bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>添加</span>
+                  </button>
                 </div>
-              )}
+              </div>
 
               {/* Abstract */}
               {selectedPaper.abstractNote && (
